@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- net9.0 like the server: the .NET 10 SDK compiler fatals on this Windows build (CET). -->
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyTitle>Conduit Launcher</AssemblyTitle>
+    <Product>Conduit</Product>
+    <Description>Stdio front for the Conduit MCP server: runs it from a shadow copy and restarts it when a new build lands in dist/server, so the AI host does not have to be restarted (from SkyLink v1.7.0's launcher, MIT)</Description>
+    <Version>1.0.0</Version>
+    <!-- Run as "dotnet ConduitLauncher.dll"; no .exe apphost. -->
+    <UseAppHost>false</UseAppHost>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+</Project>
