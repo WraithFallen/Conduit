@@ -43,6 +43,38 @@ public class WorldTools : ToolBase
     public async Task<object> DeleteRef(string refId)
         => DeserializeResponse(await _pipe.SendRequestAsync("delete_ref", new JsonObject { ["refId"] = refId }));
 
+    // ---- live object placement ----
+    [McpServerTool]
+    [Description("Move, turn, scale, swap or drop a PLACED object live, to preview a patch. Not for actors. A preview: it is " +
+        "kept out of the save, put back before a load, and gone after a relaunch or once its cell unloads (ref_edits " +
+        "reapply). pos [x,y,z] sets the position, move [x,y,z] shifts it (frame 'world', or 'view': x right, y away from " +
+        "the player, z up). rot [x,y,z] sets the angles, turn adds to them (degrees, as get_nearby_objects detail prints). " +
+        "scale 0.01-10. swapBase: another base object of the same type (statics, movable statics, trees). drop: lower or " +
+        "raise it until its box bottom touches the surface under it (alone, nothing else in the call); with dryRun it " +
+        "just measures the gap, so it answers 'is this floating?' (box, not mesh: a tilted or odd shape can be a few units " +
+        "off). lightRadius / lightFade: this placed light's reach and brightness (all lights of a kind, or " +
+        "colour: preview_record_fields on the base). dryRun: report only. A save made meanwhile holds the game's own values, so force is no longer needed. " +
+        "Refuses a move into another exterior cell. Returns before / after and the record's name for the patch.")]
+    public async Task<object> EditRef(string refId, float[]? pos = null, float[]? move = null, float[]? rot = null,
+        float[]? turn = null, float scale = 0, string swapBase = "", bool drop = false, string frame = "world", float lightRadius = -1, float lightFade = -1,
+        bool dryRun = false, bool force = false)
+    {
+        var p = new JsonObject { ["refId"] = refId, ["scale"] = scale, ["swapBase"] = swapBase, ["drop"] = drop,
+            ["frame"] = frame, ["dryRun"] = dryRun, ["force"] = force, ["lightRadius"] = lightRadius, ["lightFade"] = lightFade };
+        foreach (var (key, v) in new[] { ("pos", pos), ("move", move), ("rot", rot), ("turn", turn) })
+            if (v != null) p[key] = new JsonArray(v.Select(f => (JsonNode)JsonValue.Create(f)!).ToArray());
+        return DeserializeResponse(await _pipe.SendRequestAsync("edit_ref", p));
+    }
+
+    [McpServerTool]
+    [Description("The live object edits made with edit_ref. action: list (default; before, after, the record as " +
+        "localId:Plugin, the plugin that last changed it, and whether the edit is still live), revert (put back), reapply " +
+        "(after its cell unloaded). refId: one edit, or empty for all. The list is also kept in " +
+        "SKSE\\Vahlok_ConduitRefEdits.json, which survives a crash; `patchOps` goes straight into housecarl_apply ops= (one patch for all of them; run pluginaudit --check staleparent after).")]
+    public async Task<object> RefEdits(string action = "list", string refId = "")
+        => DeserializeResponse(await _pipe.SendRequestAsync(action == "list" ? "ref_edits" : "change_ref_edits",
+            new JsonObject { ["action"] = action, ["refId"] = refId }));
+
     [McpServerTool]
     [Description("READ-ONLY. Find cells by words in their EditorID or name (all words must match, any case), e.g. " +
         "'karstaag castle' or 'dawnguard'. Returns editorId, name, formId, interior, and a ready 'teleport' argument. " +
@@ -103,17 +135,40 @@ public class WorldTools : ToolBase
     }
 
     [McpServerTool]
-    [Description("Find nearby objects like containers, doors, furniture, crafting stations, activators, and flora. " +
-        "Filter by type: 'all', 'container', 'chest', 'door', 'furniture', 'crafting', 'activator', 'flora', 'light'. " +
-        "Returns refId, name, type, distance, and locked status. Use this for 'what's nearby?' or 'find a forge'.")]
-    public async Task<object> GetNearbyObjects(float radius = 2048, string type = "all", int page = 1, int pageSize = 50)
+    [Description("READ-ONLY. Everything around the player with what the console shows on a click: refId, baseId, name, type, " +
+        "EditorID, distance, and `screen` (where it falls in the current picture: 0,0 top left, 1,1 bottom right, so it " +
+        "lines up with take_screenshot). Nearest first, statics and actors included, every loaded cell in range. Use it " +
+        "before screenshots, crosshair or look_at whenever a refId is needed. match: substring of the name, EditorID, model " +
+        "path or plugin. type: 'all', container, door, furniture, crafting, activator, flora, light, static, actor, or a " +
+        "record type (MSTT, TREE, MISC). onScreen: only what is drawn inside the picture; `behind` names the ref that " +
+        "blocks the line to its centre (one collision ray, so an edge may still show, and things without collision such as LOD or leaves never block).unblocked: onScreen minus those (ignored by group). notDrawn: markers, triggers, model-less refs. detail: adds model, plugins (ref and base), position, rotation, scale, cell, owner, " +
+        "enable parent, linked refs. group: one row per base object with a count; start with it in a crowded place. " +
+        "around: centre on a refId instead of the player. Disabled refs are left out and counted unless includeDisabled. " +
+        "Distance is to the object's origin, so a huge piece rooted outside the radius is missed (look_at finds those).")]
+    public async Task<object> GetNearbyObjects(float radius = 2048, string type = "all", string match = "",
+        bool onScreen = false, bool unblocked = false, bool detail = false, bool group = false, bool includeDisabled = false, string around = "",
+        int page = 1, int pageSize = 50)
     {
         var data = await _pipe.SendRequestAsync("get_nearby_objects", new JsonObject
         {
             ["radius"] = radius,
-            ["type"] = type
+            ["type"] = type,
+            ["match"] = match,
+            ["onScreen"] = onScreen,
+            ["unblocked"] = unblocked,
+            ["detail"] = detail,
+            ["group"] = group,
+            ["includeDisabled"] = includeDisabled,
+            ["around"] = around
         });
-        return PageResponse(data, "objects", page, pageSize);
+        if (data?["objects"] == null) return DeserializeResponse(data);
+        return new
+        {
+            scanned = data["scanned"]?.GetValue<int>(),
+            disabledLeftOut = data["disabledLeftOut"]?.GetValue<int>(),
+            blockedLeftOut = data["blockedLeftOut"]?.GetValue<int>(),
+            objects = PageResponse(data, "objects", page, pageSize)
+        };
     }
 
     [McpServerTool]
@@ -160,6 +215,23 @@ public class WorldTools : ToolBase
             return x is null || y is null || z is null ? null : new[] { x.Value, y.Value, z.Value };
         }
         catch (Exception) { return null; }
+    }
+
+    [McpServerTool]
+    [Description("Prepare the place you are in for a test, and answer only when it has finished loading. at: stand in front of this refId, facing " +
+        "it (a person's face side, a work table's working side; distance 100, angle in degrees from the front), use=true: also use it " +
+        "(opens the forge, the cupboard) or say who is using it. hour: 0 to 23.99. quest (FormID or EditorID) + stage: set and checked. " +
+        "calm=on: nobody notices or fights anybody (detection and combat AI off, fights stopped) until calm=off or a load. SetupTest " +
+        "does launch, save and travel too. Changes are real: use a test save.")]
+    public async Task<object> SetScene(string at = "", double? distance = null, double? angle = null, bool use = false, double? hour = null,
+        string quest = "", int? stage = null, string calm = "", double waitSeconds = 20)
+    {
+        var p = new JsonObject { ["at"] = at, ["use"] = use, ["quest"] = quest, ["calm"] = calm, ["waitSeconds"] = waitSeconds };
+        if (distance != null) p["distance"] = distance;
+        if (angle != null) p["angle"] = angle;
+        if (hour != null) p["hour"] = hour;
+        if (stage != null) p["stage"] = stage;
+        return DeserializeResponse(await _pipe.SendRequestAsync("set_scene", p, 30000 + (int)(Math.Clamp(waitSeconds, 1, 60) * 2000)));
     }
 
     [McpServerTool]
@@ -338,6 +410,18 @@ public class WorldTools : ToolBase
     public async Task<object> GetLoadedModelForms(string path, int limit = 50)
         => DeserializeResponse(await _pipe.SendRequestAsync("get_loaded_model_forms",
             new JsonObject { ["path"] = path, ["limit"] = limit }));
+
+    [McpServerTool]
+    [Description("READ-ONLY. Every way to get an item in THIS load order (Where Is It index): world placements, containers, NPCs (leveled-list odds at the player's level), merchants, recipes, plants, SPID/CID. item = a name or hex FormID. The first call reads the world from the plugins (cached after; can take a minute). places caps the placements listed per source; limit caps the sources / usedIn / temper lists (their full sizes are sourceCount / usedInCount / temperCount).")]
+    public async Task<object> WhereIsItem(string item, int places = 10, int limit = 25, int timeout_ms = 90000)
+        => DeserializeResponse(await _pipe.SendRequestAsync("where_is_item",
+            new JsonObject { ["item"] = item, ["places"] = places, ["limit"] = limit, ["timeout_ms"] = timeout_ms }, timeout_ms + 15000));
+
+    [McpServerTool]
+    [Description("READ-ONLY. What an NPC sells, wears, carries and drops (odds at the player's level) and where it is placed. npc = a name or hex FormID. places caps the placements; limit caps the worn / carried / deathItem / sold lists (full sizes in <list>Count).")]
+    public async Task<object> WhereIsNpc(string npc, int places = 10, int limit = 25)
+        => DeserializeResponse(await _pipe.SendRequestAsync("where_is_npc",
+            new JsonObject { ["npc"] = npc, ["places"] = places, ["limit"] = limit }));
 
     [McpServerTool]
     [Description("READ-ONLY. Which nearby containers hold an item (hex FormID), with counts and lock state, in one call.")]
@@ -523,7 +607,6 @@ public class WorldTools : ToolBase
                 var valuableItems = items
                     .Where(i => (i?["value"]?.GetValue<int>() ?? 0) >= minValue)
                     .OrderByDescending(i => i?["value"]?.GetValue<int>() ?? 0)
-                    .Take(10)
                     .Select(i => new
                     {
                         name = i?["name"]?.GetValue<string>() ?? "",
@@ -535,16 +618,17 @@ public class WorldTools : ToolBase
 
                 if (valuableItems.Count == 0) continue;
 
-                var totalValue = valuableItems.Sum(i => i.value * i.count);
+                var totalValue = valuableItems.Sum(i => (long)i.value * i.count);   // every stack, not only the ten shown
 
                 results.Add(new
                 {
                     container = obj?["name"]?.GetValue<string>() ?? "Unknown",
                     refId,
                     distance = obj?["distance"]?.GetValue<float>() ?? 0,
-                    isLocked = obj?["isLocked"]?.GetValue<bool>() ?? false,
+                    isLocked = invData?["isLocked"]?.GetValue<bool>() ?? obj?["isLocked"]?.GetValue<bool>() ?? false,
                     totalValue,
-                    topItems = valuableItems
+                    stacks = valuableItems.Count,
+                    topItems = valuableItems.Take(10).ToList()
                 });
             }
             catch { continue; }

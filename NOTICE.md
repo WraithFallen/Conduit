@@ -39,6 +39,11 @@ now GPL-3.0-or-later; its earlier releases were MIT.
 https://github.com/hakasapl/MeshReloadFramework, GPL-3.0. The loaded-models tools follow its idea; the code here is an
 independent implementation.
 
+## Where Is It (uniwars)
+
+https://www.nexusmods.com/skyrimspecialedition/mods/202945, GPL-3.0-or-later, Copyright (C) 2026 uniwars. The code in
+`plugin/src/whereisit/` is its item index, adapted to run without its window; the notices are kept in the files.
+
 ## CommonLibSSE-NG (CharmedBaryon)
 
 https://github.com/CharmedBaryon/CommonLibSSE-NG, MIT (Copyright (c) 2018 Ryan-rsm-McKenzie and contributors). Not

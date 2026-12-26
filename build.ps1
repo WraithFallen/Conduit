@@ -11,6 +11,9 @@ Set-Location (Join-Path $PSScriptRoot "plugin")
 if (-not (Test-Path "extern\CommonLibSSE-NG\CMakeLists.txt")) { throw "plugin\extern\CommonLibSSE-NG missing: clone CommonLibSSE-NG there (see README: Building)" }
 cmake --preset default "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Zi" "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO"
 if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
-cmake --build build --config Release --target Vahlok_Conduit
+# two DLLs. Vahlok_Conduit.dll (host) -> <mod>\SKSE\Plugins\; Vahlok_ConduitLogic.dll + .pdb ->
+# <mod>\SKSE\Plugins\Vahlok_Conduit\ (a subfolder, so SKSE does not load it as a plugin). A logic-only change can be
+# deployed while the game runs (overwrite the logic DLL, then reload_logic); a host change needs the game closed.
+cmake --build build --config Release --target Vahlok_Conduit Vahlok_ConduitLogic
 if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-Get-ChildItem build\Release\Vahlok_Conduit.* | Select-Object Name, Length, LastWriteTime
+Get-ChildItem build\Release\Vahlok_Conduit.*, build\Release\Vahlok_ConduitLogic.* | Select-Object Name, Length, LastWriteTime

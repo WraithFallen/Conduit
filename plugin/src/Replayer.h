@@ -96,7 +96,8 @@ namespace Conduit {
         float _want[5]{};
         double _errSum = 0, _errMax = 0;
         int _lastFp = -1;
-        bool _controlsTaken = false, _movementWas = true, _lookingWas = true;
+        bool _controlsTaken = false;
+        std::uint32_t _controlsWere[2]{};   // the enabled controls and the stored copy, as they were
         std::string _ws, _cell;               // the segment's location
         std::string _path, _outPath, _buffer, _stopReason, _pendingReason, _segmentNote, _writeError;
         void* _file = nullptr;                // HANDLE

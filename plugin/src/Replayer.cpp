@@ -1,4 +1,5 @@
 #include "Replayer.h"
+#include "Helpers.h"
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
@@ -52,11 +53,40 @@ namespace Conduit {
             return a_pc->GetWorldspace() ? Hex(a_pc->GetWorldspace()->GetFormID()) : "";
         }
 
-        void SetControls(bool a_movement, bool a_looking) {
-            if (auto* cm = RE::ControlMap::GetSingleton()) {
-                cm->ToggleControls(RE::ControlMap::UEFlag::kMovement, a_movement);
-                cm->ToggleControls(RE::ControlMap::UEFlag::kLooking, a_looking);
+        // Not ControlMap::ToggleControls / Is...ControlsEnabled: on 1.6 this CommonLib's fields after the context table are 8
+        // bytes early, so those read and wrote the SIZE of the open-context list, and a replay never locked the
+        // controls (found). Same steps as ToggleControls, at the right place.
+        using Flag = RE::ControlMap::UEFlag;
+        using Flags = SKSE::stl::enumeration<Flag, std::uint32_t>;
+        Flags* Controls(RE::ControlMap* a_map) {
+            return reinterpret_cast<Flags*>(reinterpret_cast<std::byte*>(a_map) + offsetof(RE::ControlMap, enabledControls) + Helpers::ControlMapShift());
+        }
+        void Toggle(RE::ControlMap* a_map, Flag a_flag, bool a_on) {
+            auto* now = Controls(a_map);   // [0] enabled, [1] the copy kept while a menu or script has them stored
+            const auto before = now[0];
+            for (int i = 0; i < 2; ++i) {
+                if (i && now[i].underlying() == static_cast<std::uint32_t>(Flag::kInvalid)) break;
+                if (a_on) now[i].set(a_flag); else now[i].reset(a_flag);
             }
+            RE::UserEventEnabled event{ now[0], before };   // the engine tells its input handlers the same way
+            a_map->SendEvent(std::addressof(event));
+        }
+
+        // the stored copy is what a closing menu puts back, so it is restored on its own. A copy made during the
+        // replay holds our two switched-off controls and gets what was enabled before it.
+        void RestoreControls(RE::ControlMap* a_map, std::uint32_t a_enabled, std::uint32_t a_stored) {
+            auto* now = Controls(a_map);
+            const auto before = now[0];
+            constexpr auto invalid = static_cast<std::uint32_t>(Flag::kInvalid);
+            const std::uint32_t were[2]{ a_enabled, a_stored == invalid ? a_enabled : a_stored };
+            for (int i = 0; i < 2; ++i) {
+                if (i && now[i].underlying() == invalid) break;
+                for (auto flag : { Flag::kMovement, Flag::kLooking })
+                    if (were[i] & static_cast<std::uint32_t>(flag)) now[i].set(flag);
+            }
+            if (now[0].underlying() == before.underlying()) return;
+            RE::UserEventEnabled event{ now[0], before };
+            a_map->SendEvent(std::addressof(event));
         }
     }
 
@@ -366,10 +396,12 @@ namespace Conduit {
         }
         if (!_controlsTaken && !_inputMode) {   // only a live session takes the controls, on its first step
             auto* cm = RE::ControlMap::GetSingleton();
-            _movementWas = cm ? cm->IsMovementControlsEnabled() : true;
-            _lookingWas = cm ? cm->IsLookingControlsEnabled() : true;
-            SetControls(false, false);
-            _controlsTaken = true;
+            if (cm) {
+                for (int i = 0; i < 2; ++i) _controlsWere[i] = Controls(cm)[i].underlying();
+                Toggle(cm, Flag::kMovement, false);
+                Toggle(cm, Flag::kLooking, false);
+                _controlsTaken = true;
+            }
         }
         const std::uint64_t now = Clock::TickMs();
         std::uint64_t dt = _lastTick ? now - _lastTick : 0;
@@ -645,12 +677,8 @@ namespace Conduit {
                 // give back only what we took, and only if it is still the way we left it (disabled). If anything
                 // re-enabled a control meanwhile, that state stands. A second disable by someone else while ours was
                 // active cannot be told apart from ours; ControlMap has no owner, and this is reported, not guessed.
-                const bool mv = _movementWas, lk = _lookingWas;
-                SKSE::GetTaskInterface()->AddTask([mv, lk]() {
-                    if (auto* cm = RE::ControlMap::GetSingleton()) {
-                        if (mv && !cm->IsMovementControlsEnabled()) cm->ToggleControls(RE::ControlMap::UEFlag::kMovement, true);
-                        if (lk && !cm->IsLookingControlsEnabled()) cm->ToggleControls(RE::ControlMap::UEFlag::kLooking, true);
-                    }
+                SKSE::GetTaskInterface()->AddTask([enabled = _controlsWere[0], stored = _controlsWere[1]]() {
+                    if (auto* cm = RE::ControlMap::GetSingleton()) RestoreControls(cm, enabled, stored);
                 });
                 _controlsTaken = false;
             }

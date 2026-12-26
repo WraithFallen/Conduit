@@ -1,3 +1,4 @@
+#include "TaskQueue.h"
 #include "WorldManager.h"
 #include "Helpers.h"
 
@@ -6,7 +7,10 @@
 
 #include <algorithm>
 #include <format>
+#include <cmath>
+#include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <cctype>
 #include <vector>
 
@@ -67,11 +71,13 @@ namespace Conduit::WorldManager {
             // SkyLink upstream BUG-071 (MIT): coc runs the loading screen inside the call, so a slow load timed the
             // request out although the move worked. Start it on the next frame and answer at once; the server waits for
             // the cell to change.
-            if (auto* tasks = SKSE::GetTaskInterface()) {
+            if (SKSE::GetTaskInterface()) {
                 // the reply only acknowledges scheduling; the command's own error is logged here
-                tasks->AddTask([cellId]() {
-                    auto r = Helpers::ExecuteConsoleCommand("coc " + cellId);
-                    if (r.contains("error")) SKSE::log::warn("deferred coc {} failed: {}", cellId, r["error"].dump());
+                TaskQueue::Post([cellId]() {   // counted
+                    // Not the console's coc: during a console command every condition the load checks prints its result
+                    // to the console, 4 s of nothing else for Riverwood. Same engine function, no console.
+                    auto* pc = RE::PlayerCharacter::GetSingleton();
+                    if (!pc || !pc->CenterOnCell(cellId.c_str())) SKSE::log::warn("deferred coc {} failed", cellId);
                 });
                 return {{"moving", true}, {"cell", cellId}, {"method", "coc"}, {"markerId", markerId}};
             }
@@ -92,23 +98,64 @@ namespace Conduit::WorldManager {
                 {"markerId", markerId}};
     }
 
-    json PlaceAtPlayer(const std::string& baseIdHex, int count) {
+    json PlaceAtPlayer(const std::string& baseIdHex, int count, int level) {
         // Like the console's player.placeatme, but answers with the references it created, so a caller can act on exactly
-        // what it spawned (the console form returns nothing). Takes any bound object, including a leveled
-        // actor list, which the engine resolves at placement.
+        // what it spawned (the console form returns nothing). Takes any bound object; a leveled NPC or
+        // item list is rolled first, as Papyrus PlaceAtMe does (leveled spawns).
         RE::FormID id = 0;
         try { id = static_cast<RE::FormID>(std::stoul(baseIdHex, nullptr, 16)); } catch (...) {}
         auto* base = id ? RE::TESForm::LookupByID<RE::TESBoundObject>(id) : nullptr;
         if (!base) return {{"error", "'" + baseIdHex + "' is not a placeable base form"}};
-        // direct creation does not resolve a leveled list (the console and Papyrus do), and spells are
-        // bound objects too. Refuse both rather than place something other than what was asked.
-        if (base->Is(RE::FormType::LeveledNPC) || base->Is(RE::FormType::LeveledItem) || base->Is(RE::FormType::LeveledSpell))
-            return {{"error", "'" + baseIdHex + "' is a leveled list: pass one of its NPC / item entries instead"}};
+        if (base->Is(RE::FormType::LeveledSpell))
+            return {{"error", "'" + baseIdHex + "' is a leveled spell list, not something placeable"}};
         if (base->Is(RE::FormType::Spell) || base->Is(RE::FormType::Enchantment))   // scrolls/potions stay placeable
             return {{"error", "'" + baseIdHex + "' is a spell or enchantment, not something placeable"}};
         auto* player = RE::PlayerCharacter::GetSingleton();
         if (!player) return {{"error", "Player not available"}};
         count = std::clamp(count, 1, 10);
+        RE::TESLeveledList* list = nullptr;
+        if (auto* lc = base->As<RE::TESLevCharacter>()) list = lc;
+        else if (auto* li = base->As<RE::TESLevItem>()) list = li;
+        if (list) {
+            // The game's own roll of a leveled list, as PlaceAtMe makes it.
+            // level: the caller's, else the player's (Papyrus passes the target ref's calc level; the target is the
+            // player here). Nested lists recurse inside the engine, so rolledFrom names the list we were given.
+            const int lvl = level > 0 ? std::clamp(level, 1, 0xFFFF) : static_cast<int>(player->GetLevel());
+            RE::BSScrapArray<RE::CALCED_OBJECT> rolled;
+            list->CalculateCurrentFormList(static_cast<std::uint16_t>(lvl), static_cast<std::int16_t>(count), rolled, 0, true);
+            json refs = json::array();
+            json rolls = json::array();
+            int placedTotal = 0;
+            int attempts = 0;
+            for (auto& c : rolled) {
+                auto* f = c.form;
+                // the count is a signed 32-bit number; CommonLib types it uint16 + pad, which reads 65536 as 0
+                static_assert(offsetof(RE::CALCED_OBJECT, count) == 0x08 && sizeof(RE::CALCED_OBJECT) == 0x28);
+                const std::int32_t n = *reinterpret_cast<const std::int32_t*>(reinterpret_cast<const std::byte*>(&c) + 0x08);
+                json roll = {{"rolledBase", f ? std::format("{:08X}", f->GetFormID()) : "none"}, {"count", n}};
+                if (f) {
+                    if (const char* n = f->GetName(); n && n[0]) roll["name"] = Helpers::Utf8(n);
+                    if (auto* file = f->GetFile(0)) roll["plugin"] = std::string(file->GetFilename());
+                }
+                rolls.push_back(roll);
+                auto* bo = f ? f->As<RE::TESBoundObject>() : nullptr;
+                for (std::int32_t k = 0; bo && k < n && placedTotal < 10 && attempts < 20; ++k) {   // attempts capped too
+                    ++attempts;
+                    auto ref = player->PlaceObjectAtMe(bo, false);
+                    if (!ref) continue;
+                    ++placedTotal;
+                    json r = {{"refId", std::format("{:08X}", ref->GetFormID())}, {"rolledBase", roll["rolledBase"]},
+                              {"rolledFrom", std::format("{:08X}", id)}, {"level", lvl}};
+                    if (auto* b = ref->GetBaseObject()) r["baseId"] = std::format("{:08X}", b->GetFormID());
+                    if (const char* n = ref->GetName(); n && n[0]) r["name"] = Helpers::Utf8(n);
+                    refs.push_back(r);
+                }
+            }
+            // An empty roll (chance-none, or no entry at or below the level) is a success with nothing placed: said
+            // explicitly, so a caller never reads it as a failed call.
+            return {{"placed", refs}, {"requested", count}, {"base", std::format("{:08X}", id)}, {"leveled", true},
+                    {"level", lvl}, {"rolls", rolls}, {"emptyRoll", rolls.empty()}};
+        }
         json refs = json::array();
         for (int i = 0; i < count; ++i) {
             auto ref = player->PlaceObjectAtMe(base, false);
@@ -184,6 +231,8 @@ namespace Conduit::WorldManager {
             result["previous"] = previous["name"];
             result["previousWeather"] = previous;
         }
+        if (auto* loc = RE::PlayerCharacter::GetSingleton() ? RE::PlayerCharacter::GetSingleton()->GetCurrentLocation() : nullptr)
+            result["locationId"] = std::format("{:08X}", loc->GetFormID());   // ENB can give a location its own weather
         result["weatherPct"] = sky->currentWeatherPct;
 
         return result;
@@ -308,88 +357,304 @@ namespace Conduit::WorldManager {
         return result;
     }
 
-    json GetNearbyObjects(float radius, const std::string& typeFilter) {
+    static RE::TESObjectREFR* LookupRef(const std::string& hex);
+
+    // expansion #6: a load door's link, resolved from the winning runtime data; null when the door has
+    // none. problem: DEST_UNRESOLVED (no linked door), DEST_DISABLED / DEST_DELETED, NO_RETURN (the destination door's own
+    // teleport leads to a DIFFERENT door); a destination with no teleport is one-way (no problem)
+    static json DoorLink(RE::TESObjectREFR& ref) {
+        auto* xt = ref.extraList.GetByType<RE::ExtraTeleport>();
+        if (!xt || !xt->teleportData) return nullptr;
+        json t;
+        auto dest = xt->teleportData->linkedDoor.get();
+        if (!dest) {
+            t["destDoor"] = nullptr;
+            t["problem"] = "DEST_UNRESOLVED";
+        } else {
+            t["destDoor"] = std::format("{:08X}", dest->GetFormID());
+            t["destDisabled"] = dest->IsDisabled();
+            t["destDeleted"] = dest->IsDeleted();
+            if (auto* c = dest->GetParentCell()) {
+                t["destCell"] = std::format("{:08X}", c->GetFormID());
+                if (const char* e = c->GetFormEditorID(); e && e[0]) t["destCellEditorId"] = e;
+            }
+            auto* xb = dest->extraList.GetByType<RE::ExtraTeleport>();
+            if (!xb || !xb->teleportData) {
+                t["returns"] = "none";
+            } else {
+                auto back = xb->teleportData->linkedDoor.get();
+                if (back && back.get() == &ref) t["returns"] = "here";
+                else if (back) {
+                    t["returns"] = "elsewhere";
+                    t["returnsTo"] = std::format("{:08X}", back->GetFormID());
+                } else t["returns"] = "unresolved";
+            }
+            if (dest->IsDeleted()) t["problem"] = "DEST_DELETED";
+            else if (dest->IsDisabled()) t["problem"] = "DEST_DISABLED";
+            else if (t["returns"] == "elsewhere" || t["returns"] == "unresolved") t["problem"] = "NO_RETURN";
+        }
+        if (auto* f = Helpers::DefiningFile(&ref)) t["plugin"] = std::string(f->GetFilename());
+        return t;
+    }
+
+    // everything around the player with the details the console shows on a click, in one call.
+    // Walks every loaded cell in range (the old version saw only the player's own cell, so outdoors it missed whatever
+    // stood across a cell line) plus the worldspace's persistent cell. `screen` is where the object's box centre falls in
+    // the current picture (0,0 top left, 1,1 bottom right); a wall in front does not remove it, but
+    // `behind` then names the ref in the way.
+    json GetNearbyObjects(const NearbyQuery& q) {
         auto* player = RE::PlayerCharacter::GetSingleton();
-        if (!player) return {{"error", "Player not available"}};
+        auto* tes = RE::TES::GetSingleton();
+        if (!player || !tes) return {{"error", "Player not available"}};
+        if (!player->GetParentCell()) return {{"error", "Cell not available"}};
 
-        auto* cell = player->GetParentCell();
-        if (!cell) return {{"error", "Cell not available"}};
+        auto lower = [](std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return s;
+        };
+        const std::string type = lower(q.type), match = lower(q.match);
 
-        auto playerPos = player->GetPosition();
-        json objects = json::array();
+        RE::NiPoint3 center = player->GetPosition();
+        if (!q.around.empty()) {
+            auto* around = LookupRef(q.around);
+            if (!around) return {{"error", "Reference not found: " + q.around}};
+            center = around->GetPosition();
+        }
 
-        std::string lowerFilter = typeFilter;
-        std::transform(lowerFilter.begin(), lowerFilter.end(), lowerFilter.begin(), ::tolower);
+        auto* camera = RE::Main::WorldRootCamera();
+        // row-major world-to-clip matrix; w <= 0 is behind the camera
+        auto project = [&](const RE::NiPoint3& p, float& sx, float& sy) {
+            if (!camera) return false;
+            const auto& m = camera->GetRuntimeData().worldToCam;
+            const float w = m[3][0] * p.x + m[3][1] * p.y + m[3][2] * p.z + m[3][3];
+            if (w <= 1e-4f) return false;
+            sx = ((m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3]) / w + 1.0f) * 0.5f;
+            sy = 1.0f - ((m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3]) / w + 1.0f) * 0.5f;
+            return sx >= 0.0f && sx <= 1.0f && sy >= 0.0f && sy <= 1.0f;
+        };
 
-        cell->ForEachReferenceInRange(playerPos, radius, [&](RE::TESObjectREFR* refPtr) -> RE::BSContainer::ForEachResult {
-            if (!refPtr || refPtr == player) return RE::BSContainer::ForEachResult::kContinue;
-            auto& ref = *refPtr;
+        struct Row { RE::TESObjectREFR* ref; float dist; std::string type; bool onScreen; float sx, sy; bool drawn; RE::NiPoint3 aim; };
+        std::vector<Row> rows;
+        std::unordered_set<RE::FormID> seen;  // a ref reachable through two cells is counted once
+        std::size_t scanned = 0, hiddenDisabled = 0;
 
-            try {
-                auto* baseObj = ref.GetBaseObject();
-                if (!baseObj) return RE::BSContainer::ForEachResult::kContinue;
+        std::function<RE::BSContainer::ForEachResult(RE::TESObjectREFR*)> visit;
+        visit = [&](RE::TESObjectREFR* ref) -> RE::BSContainer::ForEachResult {
+            constexpr auto kNext = RE::BSContainer::ForEachResult::kContinue;
+            if (!ref || ref == player || !Helpers::FormReadable(ref)) return kNext;
+            auto* base = ref->GetBaseObject();
+            if (!base || !Helpers::FormReadable(base) || !seen.insert(ref->GetFormID()).second) return kNext;
+            ++scanned;
 
-                std::string typeStr;
-                bool include = lowerFilter.empty() || lowerFilter == "all";
+            const auto ft = base->GetFormType();
+            const std::string sig = lower(std::string(RE::FormTypeToString(ft)));
+            std::string t;
+            switch (ft) {
+                case RE::FormType::Container: t = "container"; break;
+                case RE::FormType::Door: t = "door"; break;
+                case RE::FormType::Furniture: t = "furniture"; break;
+                case RE::FormType::Activator: t = "activator"; break;
+                case RE::FormType::Flora: t = "flora"; break;
+                case RE::FormType::Light: t = "light"; break;
+                case RE::FormType::Static: t = "static"; break;
+                default: t = ref->As<RE::Actor>() ? "actor" : sig; break;
+            }
+            if (!type.empty() && type != "all" && type != t && type != sig) {
+                const bool alias = (type == "chest" && t == "container") || (type == "plant" && t == "flora") ||
+                                   (type == "crafting" && t == "furniture");
+                if (!alias) return kNext;
+            }
 
-                switch (baseObj->GetFormType()) {
-                    case RE::FormType::Container:
-                        typeStr = "container";
-                        if (lowerFilter == "container" || lowerFilter == "chest") include = true;
-                        break;
-                    case RE::FormType::Door:
-                        typeStr = "door";
-                        if (lowerFilter == "door") include = true;
-                        break;
-                    case RE::FormType::Furniture:
-                        typeStr = "furniture";
-                        if (lowerFilter == "furniture" || lowerFilter == "crafting") include = true;
-                        break;
-                    case RE::FormType::Activator:
-                        typeStr = "activator";
-                        if (lowerFilter == "activator") include = true;
-                        break;
-                    case RE::FormType::Flora:
-                        typeStr = "flora";
-                        if (lowerFilter == "flora" || lowerFilter == "plant") include = true;
-                        break;
-                    case RE::FormType::Light:
-                        typeStr = "light";
-                        if (lowerFilter == "light") include = true;
-                        break;
-                    case RE::FormType::Static:
-                        typeStr = "static";
-                        if (lowerFilter == "static") include = true;
-                        break;
-                    default:
-                        if (ref.As<RE::Actor>()) return RE::BSContainer::ForEachResult::kContinue;
-                        typeStr = "other";
-                        break;
+            if (!match.empty()) {
+                bool hit = false;
+                auto test = [&](const char* s) { if (!hit && s && *s) hit = lower(s).find(match) != std::string::npos; };
+                test(ref->GetName());
+                test(base->GetName());
+                test(Helpers::EditorId(base).c_str());
+                test(Helpers::EditorId(ref).c_str());
+                if (auto* m = base->As<RE::TESModel>()) test(m->GetModel());
+                if (auto* f = Helpers::DefiningFile(ref)) test(f->GetFilename().data());
+                if (auto* f = ref->GetFile(-1)) test(f->GetFilename().data());
+                if (auto* f = Helpers::DefiningFile(base)) test(f->GetFilename().data());
+                if (!hit) return kNext;
+            }
+            // counted after the filters, so the number answers "what did my question leave out"
+            if (ref->IsDisabled() && !q.includeDisabled) { ++hiddenDisabled; return kNext; }
+
+            Row r{ ref, ref->GetPosition().GetDistance(center), std::move(t), false, 0.0f, 0.0f, false, {} };
+            // editor markers and model-less refs (triggers, idle and sound markers) keep a 3D node but nothing is drawn
+            auto* tm = base->As<RE::TESModel>();
+            const bool marker = ft == RE::FormType::IdleMarker || ((ft == RE::FormType::Static || ft == RE::FormType::Activator || ft == RE::FormType::Furniture) &&
+                                                                      (base->GetFormFlags() & (1u << 23)));
+            auto* root = ref->Get3D();
+            r.drawn = root && !marker && !root->GetAppCulled() && (r.type == "actor" || !tm || (tm->GetModel() && *tm->GetModel()));
+            if (r.drawn) {
+                RE::NiPoint3 aim = root->world.translate;
+                if (auto* b = base->As<RE::TESBoundObject>(); !b || b->boundData.boundMax.x <= b->boundData.boundMin.x) {
+                    if (root->worldBound.radius > 0.0f) aim = root->worldBound.center;  // no usable OBND; the origin is often underground
+                } else {
+                    const auto& bd = b->boundData;
+                    const RE::NiPoint3 mid{ (bd.boundMin.x + bd.boundMax.x) * 0.5f, (bd.boundMin.y + bd.boundMax.y) * 0.5f,
+                                            (bd.boundMin.z + bd.boundMax.z) * 0.5f };
+                    aim = root->world.translate + root->world.rotate * (mid * root->world.scale);
                 }
-
-                if (!include) return RE::BSContainer::ForEachResult::kContinue;
-
-                auto refPos = ref.GetPosition();
-                float dx = refPos.x - playerPos.x;
-                float dy = refPos.y - playerPos.y;
-                float dz = refPos.z - playerPos.z;
-                float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-
-                json obj;
-                obj["refId"] = std::format("{:08X}", ref.GetFormID());
-                obj["baseId"] = std::format("{:08X}", baseObj->GetFormID());
-                obj["name"] = ref.GetName() ? ref.GetName() : (baseObj->GetName() ? baseObj->GetName() : "");
-                obj["type"] = typeStr;
-                obj["distance"] = distance;
-                obj["isLocked"] = ref.IsLocked();
-
-                objects.push_back(obj);
-            } catch (...) {}
-
-            return RE::BSContainer::ForEachResult::kContinue;
+                r.aim = aim;
+                r.onScreen = project(aim, r.sx, r.sy);
+            }
+            if (q.onScreen && !r.onScreen) return kNext;
+            rows.push_back(std::move(r));
+            return kNext;
+        };
+        auto walk = [&](RE::TESObjectCELL* cell, bool needAttached) {
+            if (cell && Helpers::FormReadable(cell) && (!needAttached || cell->IsAttached()))
+                cell->ForEachReferenceInRange(center, q.radius, visit);
+        };
+        // the same cells LookAt walks (never TES::ForEachReferenceInRange: it crashed in GetSkyCell, see NPCManager.cpp)
+        if (auto* in = tes->interiorCell; in && Helpers::FormReadable(in)) {
+            walk(in, false);
+        } else {
+            if (auto* grid = tes->gridCells) {
+                for (std::uint32_t x = 0; x < grid->length; ++x)
+                    for (std::uint32_t y = 0; y < grid->length; ++y) walk(grid->GetCell(x, y), true);
+            }
+            if (auto* ws = tes->worldSpace; ws && Helpers::FormReadable(ws)) walk(ws->persistentCell, false);
+        }
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+            return a.dist != b.dist ? a.dist < b.dist : a.ref->GetFormID() < b.ref->GetFormID();
         });
 
-        return {{"objects", objects}, {"count", objects.size()}};
+        auto hex = [](const RE::TESForm* f) { return std::format("{:08X}", f->GetFormID()); };
+        auto r1 = [](float v) { return std::round(static_cast<double>(v) * 10.0) / 10.0; };
+        auto r3 = [](float v) { return std::round(static_cast<double>(v) * 1000.0) / 1000.0; };
+        json objects = json::array();
+
+        if (q.group) {
+            struct G { const Row* first; std::size_t n; };
+            std::unordered_map<RE::FormID, G> by;
+            std::vector<RE::FormID> order;
+            for (const auto& r : rows) {
+                auto [it, fresh] = by.try_emplace(r.ref->GetBaseObject()->GetFormID(), G{ &r, 0 });
+                if (fresh) order.push_back(it->first);
+                ++it->second.n;
+            }
+            for (auto id : order) {
+                const auto& g = by.at(id);
+                auto* base = g.first->ref->GetBaseObject();
+                json o = {{"baseId", hex(base)}, {"type", g.first->type}, {"count", g.n},
+                          {"nearestRefId", hex(g.first->ref)}, {"nearest", r1(g.first->dist)}};
+                if (auto e = Helpers::EditorId(base); !e.empty()) o["editorId"] = std::move(e);
+                if (const char* n = base->GetName(); n && *n) o["name"] = Helpers::Utf8(n);
+                if (auto* m = base->As<RE::TESModel>(); m && m->GetModel() && *m->GetModel()) o["model"] = Helpers::Utf8(m->GetModel());
+                objects.push_back(std::move(o));
+            }
+            return {{"count", objects.size()}, {"references", rows.size()}, {"scanned", scanned},
+                    {"disabledLeftOut", hiddenDisabled}, {"objects", std::move(objects)}};
+        }
+
+        // what stands between the camera and the object's centre, from one line-of-sight ray through the collision world;
+        // null when the ray gets there or hits the object itself. One point only: an object can peek out around a blocker.
+        auto* world = player->GetParentCell()->GetbhkWorld();
+        std::uint32_t filter = 0;
+        player->GetCollisionFilterInfo(filter);
+        filter = (filter & 0xFFFF0000u) | static_cast<std::uint32_t>(RE::COL_LAYER::kLOS);
+        auto blocker = [&](const Row& row) -> json {
+            if (!world || !camera) return nullptr;
+            const float k = RE::bhkWorld::GetWorldScale();
+            const auto& o = camera->world.translate;
+            RE::bhkPickData pick;
+            pick.rayInput.from.quad = _mm_setr_ps(o.x * k, o.y * k, o.z * k, 0.0f);
+            pick.rayInput.to.quad = _mm_setr_ps(row.aim.x * k, row.aim.y * k, row.aim.z * k, 0.0f);
+            pick.rayInput.filterInfo = filter;
+            RE::BSReadLockGuard lock(world->worldLock);
+            if (!world->PickObject(pick) || !pick.rayOutput.HasHit()) return nullptr;
+            auto* hit = RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable);
+            if (hit == row.ref) return nullptr;
+            return hit ? json(hex(hit)) : json("landscape or unknown");
+        };
+
+        std::size_t unreadable = 0, blocked = 0;
+        for (const auto& row : rows) {
+            auto& ref = *row.ref;
+            auto* base = ref.GetBaseObject();
+            try {
+                json o;
+                o["refId"] = hex(&ref);
+                o["baseId"] = hex(base);
+                const char* nm = ref.GetName();
+                if (!nm || !*nm) nm = base->GetName();
+                o["name"] = Helpers::Utf8(nm);
+                o["type"] = row.type;
+                if (auto e = Helpers::EditorId(base); !e.empty()) o["editorId"] = std::move(e);
+                o["distance"] = r1(row.dist);
+                if (row.onScreen) {
+                    o["screen"] = {r3(row.sx), r3(row.sy)};
+                    if (json b = blocker(row); !b.is_null()) {
+                        if (q.unblocked) { ++blocked; continue; }
+                        o["behind"] = std::move(b);
+                    }
+                }
+                if (!row.drawn) o["notDrawn"] = true;
+                if (ref.IsLocked()) o["isLocked"] = true;
+                if (ref.IsDisabled()) o["disabled"] = true;
+                // expansion #8: a crafting station is furniture with a workbench type
+                if (auto* fu = base->As<RE::TESFurniture>()) {
+                    static const char* kBench[] = {"none", "createObject", "smithingWeapon", "enchanting",
+                                                   "enchantingExperiment", "alchemy", "alchemyExperiment", "smithingArmor"};
+                    const auto bt = static_cast<unsigned>(fu->workBenchData.benchType.get());
+                    if (bt > 0 && bt < 8) o["workbench"] = kBench[bt];
+                }
+                if (row.type == "door") {
+                    if (json t = DoorLink(ref); !t.is_null()) o["teleport"] = std::move(t);
+                }
+                if (q.detail) {
+                    if (!ref.Get3D()) o["no3D"] = true;
+                    // a model swap is what is drawn, so it is reported apart from the base's own model
+                    if (auto* m = base->As<RE::TESModel>(); m && m->GetModel() && *m->GetModel()) o["model"] = Helpers::Utf8(m->GetModel());
+                    if (auto* sw = ref.extraList.GetByType<RE::ExtraModelSwap>(); sw && sw->modelSwap && sw->modelSwap->GetModel())
+                        o["modelSwap"] = Helpers::Utf8(sw->modelSwap->GetModel());
+                    if (auto* f = Helpers::DefiningFile(&ref)) o["definedIn"] = Helpers::Utf8(f->GetFilename().data());
+                    if (auto* f = ref.GetFile(-1)) o["lastChangedBy"] = Helpers::Utf8(f->GetFilename().data());
+                    if (auto* f = Helpers::DefiningFile(base)) o["baseDefinedIn"] = Helpers::Utf8(f->GetFilename().data());
+                    if (auto* f = base->GetFile(-1)) o["baseLastChangedBy"] = Helpers::Utf8(f->GetFilename().data());
+                    const auto p = ref.GetPosition();
+                    const auto a = ref.GetAngle();
+                    constexpr float kDeg = 57.29578f;
+                    o["pos"] = {r1(p.x), r1(p.y), r1(p.z)};
+                    o["rotDeg"] = {r1(a.x * kDeg), r1(a.y * kDeg), r1(a.z * kDeg)};
+                    if (auto* root = ref.Get3D()) o["scale"] = r3(root->world.scale);
+                    if (auto* c = ref.GetParentCell()) o["cellId"] = hex(c);
+                    if (auto* own = ref.GetOwner()) {
+                        o["owner"] = hex(own);
+                        if (const char* on = own->GetName(); on && *on) o["ownerName"] = Helpers::Utf8(on);
+                    }
+                    if (auto* ep = ref.extraList.GetByType<RE::ExtraEnableStateParent>()) {
+                        if (auto par = ep->parent.get()) {
+                            o["enableParent"] = hex(par.get());
+                            o["enableParentDisabled"] = par->IsDisabled();
+                        }
+                    }
+                    if (auto* lr = ref.extraList.GetByType<RE::ExtraLinkedRef>()) {
+                        json links = json::array();
+                        for (auto& l : lr->linkedRefs) {
+                            if (!l.refr) continue;
+                            json e = {{"refId", hex(l.refr)}};
+                            if (l.keyword) {
+                                const char* k = l.keyword->GetFormEditorID();
+                                e["keyword"] = k && *k ? std::string(k) : hex(l.keyword);
+                            }
+                            links.push_back(std::move(e));
+                        }
+                        if (!links.empty()) o["linkedRefs"] = std::move(links);
+                    }
+                }
+                objects.push_back(std::move(o));
+            } catch (...) { ++unreadable; }
+        }
+        json out = {{"count", objects.size()}, {"scanned", scanned}, {"disabledLeftOut", hiddenDisabled}};
+        if (unreadable) out["unreadable"] = unreadable;
+        if (q.unblocked) out["blockedLeftOut"] = blocked;
+        out["objects"] = std::move(objects);
+        return out;
     }
 
     json UnlockDoor(const std::string& refFormIdHex) {
@@ -444,10 +709,27 @@ namespace Conduit::WorldManager {
             for (auto& [itemForm, data] : inv) {
                 if (!itemForm || data.first <= 0) continue;
                 try {
+                    // a copy with its own enchantment or tempering is worth more than its base: one row each
+                    auto plain = data.first;
+                    if (data.second && data.second->extraLists)
+                        for (auto* x : *data.second->extraLists) {
+                            if (!x || !(x->HasType(RE::ExtraDataType::kEnchantment) || x->HasType(RE::ExtraDataType::kHealth))) continue;
+                            const auto n = std::min<std::int32_t>(std::max<std::int32_t>(x->GetCount(), 1), plain);
+                            if (n <= 0) break;
+                            RE::InventoryEntryData own(itemForm, n);
+                            own.AddExtraList(x);
+                            // not GetDisplayName(): it adds a text record to the game's own list for a tempered item
+                            const auto* text = x->GetByType<RE::ExtraTextDisplayData>();
+                            const char* nm = text ? text->displayName.c_str() : nullptr;
+                            items.push_back({{"formId", std::format("{:08X}", itemForm->GetFormID())}, {"name", Helpers::Utf8(nm && *nm ? nm : itemForm->GetName())},
+                                             {"count", n}, {"weight", itemForm->GetWeight()}, {"value", own.GetValue()}, {"customized", true}});
+                            plain -= n;
+                        }
+                    if (plain <= 0) continue;
                     json item;
                     item["formId"] = std::format("{:08X}", itemForm->GetFormID());
                     item["name"] = itemForm->GetName();
-                    item["count"] = data.first;
+                    item["count"] = plain;
 
                     if (auto* boundObj = itemForm->As<RE::TESBoundObject>()) {
                         item["weight"] = boundObj->GetWeight();
@@ -620,9 +902,39 @@ namespace Conduit::WorldManager {
                 } catch (...) { continue; }
             }
 
+            // expansion #3: what a vendor SELLS lives in the merchant chest of its vendor faction
+            // (FACTION_VENDOR_DATA.merchantContainer, VENC), not on the actor; `items` above is the actor's own pack.
+            json vendors = json::array();
+            actor->VisitFactions([&](RE::TESFaction* faction, std::int8_t) -> bool {
+                if (!faction || !faction->IsVendor()) return false;
+                json v = {{"factionId", std::format("{:08X}", faction->GetFormID())},
+                          {"faction", faction->GetName() ? Helpers::Utf8(faction->GetName()) : ""}};
+                if (auto* file = faction->GetFile(0)) v["factionPlugin"] = std::string(file->GetFilename());
+                auto* chest = faction->vendorData.merchantContainer;
+                if (!chest) {
+                    v["chest"] = nullptr;
+                    v["problem"] = "NO_CHEST";
+                } else {
+                    v["chest"] = std::format("{:08X}", chest->GetFormID());
+                    v["chestDisabled"] = chest->IsDisabled();
+                    json ci = json::array();
+                    std::int64_t total = 0;
+                    for (auto& [f, d] : chest->GetInventory()) {
+                        if (!f || d.first <= 0) continue;
+                        total += d.first;
+                        if (ci.size() < 200) ci.push_back({{"formId", std::format("{:08X}", f->GetFormID())}, {"count", d.first}});
+                    }
+                    v["chestItems"] = ci;
+                    v["chestDistinct"] = ci.size();
+                    v["chestTotal"] = total;
+                    if (ci.empty()) v["problem"] = "EMPTY_CHEST";
+                }
+                vendors.push_back(v);
+                return false;
+            });
             return {{"refId", refFormIdHex},
                     {"name", actor->GetName() ? actor->GetName() : ""},
-                    {"items", items}, {"count", items.size()}};
+                    {"items", items}, {"count", items.size()}, {"vendors", vendors}};
         } catch (...) {
             return {{"error", "Failed to get merchant inventory: " + refFormIdHex}};
         }
@@ -755,6 +1067,7 @@ namespace Conduit::WorldManager {
         auto* base = ref->GetBaseObject();
         r["baseId"] = base ? std::format("{:08X}", base->GetFormID()) : "";
         r["baseType"] = base ? std::string(RE::FormTypeToString(base->GetFormType())) : "";
+        r["baseEditorId"] = Helpers::EditorId(base);
         r["baseFiles"] = Files(base);
         r["refFiles"] = Files(ref);
         if (auto* cell = ref->GetParentCell()) {
@@ -989,6 +1302,112 @@ namespace Conduit::WorldManager {
             r["packageId"] = nullptr;
         }
         r["hasProcess"] = actor->GetActorRuntimeData().currentProcess != nullptr;
+        // what the bug catcher's NPC rules need, all additive
+        r["isDead"] = actor->IsDead();
+        r["inRagdoll"] = actor->IsInRagdollState();
+        r["onMount"] = actor->IsOnMount();   // kRidingMount shares kIsSitting's value
+        if (auto* st = actor->AsActorState()) {
+            r["sitSleepState"] = static_cast<int>(st->GetSitSleepState());
+            const auto& s1 = st->actorState1;
+            r["movingFlags"] = static_cast<bool>(s1.movingBack || s1.movingForward || s1.movingRight || s1.movingLeft);
+        }
+        if (auto furn = actor->GetOccupiedFurniture().get()) r["furnitureRefId"] = std::format("{:08X}", furn->GetFormID());
+        else r["furnitureRefId"] = nullptr;
+        r["combatTargetRefId"] = nullptr;
+        if (auto tgt = actor->GetActorRuntimeData().currentCombatTarget.get()) {
+            r["combatTargetRefId"] = std::format("{:08X}", tgt->GetFormID());
+            r["combatTargetIsPlayer"] = tgt->IsPlayerRef();
+            int shared = 0;
+            if (auto* npc = actor->GetActorBase()) {
+                for (const auto& fr : npc->factions)
+                    if (fr.faction && fr.rank >= 0 && tgt->IsInFaction(fr.faction)) ++shared;
+            }
+            r["combatTargetSharedFactions"] = shared;
+        }
+        if (auto* pkg = actor->GetCurrentPackage()) {
+            if (auto* file = pkg->GetFile(0)) r["packageFile"] = std::string(file->GetFilename());
+            bool own = false;
+            if (auto* npc = actor->GetActorBase())
+                for (auto* p : npc->aiPackages.packages) if (p == pkg) { own = true; break; }
+            r["packageInOwnList"] = own;
+        }
+        int aliasCount = 0;
+        if (auto* xa = actor->extraList.GetByType<RE::ExtraAliasInstanceArray>()) {   // read under the lock
+            RE::BSReadLockGuard g{ xa->lock };
+            aliasCount = static_cast<int>(xa->aliases.size());
+        }
+        r["aliasCount"] = aliasCount;
+        // the "busy" block. Every read here is a snapshot on the game thread; nothing
+        // is changed (no scene end, no furniture eviction, no EvaluatePackage).
+        {
+            json busy;
+            busy["scene"] = nullptr;
+            if (auto* sc = actor->GetCurrentScene()) {
+                busy["scene"] = {{"id", std::format("{:08X}", sc->GetFormID())},
+                                 {"questId", sc->parentQuest ? json(std::format("{:08X}", sc->parentQuest->GetFormID())) : json(nullptr)},
+                                 // expansion #5: an actor still attached to a scene that is not
+                                 // playing is the stuck-scene state; the quest stage shows whether the scene's quest moved
+                                 {"isPlaying", sc->isPlaying},
+                                 {"phases", sc->phases.size()},
+                                 {"questStage", sc->parentQuest ? json(sc->parentQuest->GetCurrentStageID()) : json(nullptr)}};
+                if (auto* f = sc->GetFile(0)) busy["scene"]["plugin"] = std::string(f->GetFilename());
+            }
+            static const char* kSit[] = {"normal", "wantToSit", "waitingForSitAnim", "sitting", "wantToStand",
+                                         "wantToSleep", "waitingForSleepAnim", "sleeping", "wantToWake"};
+            int sit = -1;
+            if (auto* st = actor->AsActorState()) sit = static_cast<int>(st->GetSitSleepState());
+            busy["sitSleepState"] = (sit >= 0 && sit <= 8) ? json(kSit[sit]) : json(nullptr);
+            busy["furnitureRefId"] = r["furnitureRefId"];
+            busy["mounted"] = actor->IsOnMount();
+            busy["playerTeammate"] = actor->IsPlayerTeammate();
+            float wait = 0.0f;
+            if (auto* avo = actor->AsActorValueOwner()) wait = avo->GetActorValue(RE::ActorValue::kWaitingForPlayer);
+            busy["waitingForPlayer"] = wait;
+            bool ad = false;   // explicit false and "not on this graph" must differ
+            busy["animationDriven"] = actor->GetGraphVariableBool("bAnimationDriven", ad) ? json(ad) : json(nullptr);
+            json pk;
+            pk["slot"] = nullptr; pk["source"] = "unknown"; pk["ownerQuestId"] = nullptr;
+            auto* proc = actor->GetActorRuntimeData().currentProcess;
+            auto* pkg = actor->GetCurrentPackage();
+            if (pkg && proc) {
+                const bool runOnce = proc->middleHigh && proc->middleHigh->runOncePackage.package == pkg;
+                pk["slot"] = runOnce ? "runOnce" : "current";
+                if (pkg->ownerQuest) pk["ownerQuestId"] = std::format("{:08X}", pkg->ownerQuest->GetFormID());
+                json cands = json::array();
+                if (auto* npc = actor->GetActorBase())
+                    for (auto* p : npc->aiPackages.packages) if (p == pkg) { cands.push_back({{"source", "base"}}); break; }
+                if (auto* xa = actor->extraList.GetByType<RE::ExtraAliasInstanceArray>()) {
+                    RE::BSReadLockGuard lk{ xa->lock };   // the engine's own walk takes this lock (B)
+                    for (auto* inst : xa->aliases) {
+                        if (!inst || !inst->instancedPackages) continue;
+                        for (auto* p : *inst->instancedPackages)
+                            if (p == pkg) {
+                                cands.push_back({{"source", "questAlias"},
+                                                 {"questId", inst->quest ? json(std::format("{:08X}", inst->quest->GetFormID())) : json(nullptr)},
+                                                 {"aliasId", inst->alias ? json(inst->alias->aliasID) : json(nullptr)}});
+                                break;
+                            }
+                    }
+                }
+                if (runOnce) pk["source"] = "override";
+                else if (cands.size() == 1) pk["source"] = cands[0]["source"];
+                else if (cands.size() > 1) pk["source"] = "ambiguous";
+                if (!cands.empty()) pk["candidates"] = cands;
+            }
+            busy["package"] = pk;
+            // movement warnings: every applicable reason, structured
+            json warn = json::array();
+            if (!busy["scene"].is_null()) warn.push_back("scene");
+            if (sit > 0) warn.push_back("sitSleep");
+            if (!busy["furnitureRefId"].is_null()) warn.push_back("furniture");
+            if (busy["mounted"].get<bool>()) warn.push_back("mounted");
+            if (wait != 0.0f) warn.push_back("waitingForPlayer");
+            if (busy["animationDriven"].is_boolean() && busy["animationDriven"].get<bool>()) warn.push_back("animationDriven");
+            if (actor->IsInCombat()) warn.push_back("combat");
+            if (pk["slot"] == "runOnce") warn.push_back("runOnceOccupied");
+            busy["warnings"] = warn;
+            r["busy"] = busy;
+        }
         json vars = json::object();
         if (graphVars.is_array()) {
             for (auto& g : graphVars) {

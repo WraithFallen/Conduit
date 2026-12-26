@@ -2,9 +2,11 @@
   "name": "skyrim-mcp-plugin",
   "version-string": "1.0.0",
   "dependencies": [
+    "directxtk",
     "fmt",
     "nlohmann-json",
     "rapidcsv",
-    "spdlog"
+    "spdlog",
+    "zlib"
   ]
 }

@@ -16,7 +16,9 @@ namespace Conduit {
         json MoveActorTo(const std::string& actorFormIdHex, const std::string& targetCellOrRefId);
         json SetRelationshipRank(const std::string& actorFormIdHex, int rank);
         json KillActor(const std::string& refFormIdHex);
+        // native walk (run-once travel package), its status poll and its cancel
         json GetCrosshairRef();
+        json LookAt(int limit, float range, bool debug = false);
         json SetActorValue(const std::string& attribute, float value, const std::string& refId = "");
         json GetFactions(const std::string& refId = "");
         json PlayIdle(const std::string& idleFormIdHex, const std::string& refId = "");

@@ -1,4 +1,6 @@
 #include "EventSystem.h"
+#include "HostApi.h"
+namespace Conduit::HostLogic { void GameEvent(int kind); }   // HostSide.cpp
 #include "Clock.h"
 #include "Helpers.h"
 #include "Recorder.h"
@@ -523,10 +525,16 @@ namespace Conduit {
     static std::string RefHex(const RE::NiPointer<RE::TESObjectREFR>& a_ref) { return a_ref ? Hex(a_ref->GetFormID()) : "none"; }
 
     namespace {
+        std::uint64_t NowMs() {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
         std::atomic<bool> g_loadingScreen{ false };
+        std::atomic<std::uint32_t> g_loadingChanges{ 0 };
         std::atomic<int> g_gameLoads{ 0 };
+        std::atomic<std::uint64_t> g_loadDone{ 0 };   // NowMs() of the last finished save load
     }
     bool EventSystem::LoadingScreenActive() { return g_loadingScreen.load(std::memory_order_acquire); }
+    std::uint32_t EventSystem::LoadingScreenChanges() { return g_loadingChanges.load(std::memory_order_acquire); }
     int EventSystem::GameLoads() { return g_gameLoads.load(std::memory_order_acquire); }
 
     RE::BSEventNotifyControl EventSystem::ProcessEvent(const RE::TESLoadGameEvent*, RE::BSTEventSource<RE::TESLoadGameEvent>*) {
@@ -536,16 +544,64 @@ namespace Conduit {
         // a missed Loading Menu close used to leave the flag stuck (every gated action blocked). A
         // finished save load clears it. Clearing early is safe: the game-thread check and its timeout still apply.
         g_loadingScreen.store(false, std::memory_order_release);
+        g_loadDone.store(NowMs(), std::memory_order_release);
         PushEvent("load_game", json::object());
         return RE::BSEventNotifyControl::kContinue;
+    }
+
+    // The loading screen as the menu events tell it, so the pipe thread can answer while the game thread is busy loading
+    namespace {
+        std::mutex g_loadingLock;
+        std::uint64_t g_loadingSince = 0;   // NowMs(); 0 = none up
+        std::uint64_t g_loadingEnded = 0;
+        std::string g_loadingTo;
+
+        void NoteLoadingScreen(bool opening) {
+            std::string to;
+            if (auto* player = opening ? RE::PlayerCharacter::GetSingleton() : nullptr) {
+                const auto& target = player->GetPlayerRuntimeData().queuedTargetLoc;
+                const RE::TESForm* form = !target.isValid ? nullptr : target.interior ? static_cast<const RE::TESForm*>(target.interior) : target.world;
+                if (form) {
+                    const char* id = form->GetFormEditorID();
+                    to = id && *id ? std::string(id) : std::format("{:08X}", form->GetFormID());
+                }
+            }
+            std::scoped_lock lock(g_loadingLock);
+            if (opening) {
+                g_loadingSince = NowMs();
+                g_loadingTo = std::move(to);
+            } else {
+                g_loadingSince = 0;
+                g_loadingEnded = NowMs();
+            }
+        }
+    }
+
+    json EventSystem::LoadingState() {
+        std::scoped_lock lock(g_loadingLock);
+        const auto now = NowMs();
+        // The gate above clears when a save has loaded, a moment before the screen closes: the screen still
+        // counts as up for 15 s after that. Past it the close was missed.
+        const bool up = g_loadingSince != 0 && (LoadingScreenActive() || now - g_loadDone.load(std::memory_order_acquire) < 15000);
+        json out{{"loading", up}};
+        if (up) {
+            out["forSeconds"] = (now - g_loadingSince) / 1000.0;
+            if (!g_loadingTo.empty()) out["to"] = g_loadingTo;
+        } else if (g_loadingEnded) {
+            out["lastEndedSecondsAgo"] = (now - g_loadingEnded) / 1000.0;
+        }
+        return out;
     }
 
     RE::BSEventNotifyControl EventSystem::ProcessEvent(const RE::MenuOpenCloseEvent* event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) {
         if (!event) return RE::BSEventNotifyControl::kContinue;
         if (event->menuName == RE::LoadingMenu::MENU_NAME) {
             g_loadingScreen.store(event->opening, std::memory_order_release);
+            g_loadingChanges.fetch_add(1, std::memory_order_acq_rel);
+            NoteLoadingScreen(event->opening);
         } else if (event->menuName == RE::MainMenu::MENU_NAME && event->opening) {
             g_loadingScreen.store(false, std::memory_order_release);   // back at the main menu = not loading
+            HostLogic::GameEvent(kLogicMainMenu);   // live ref edits go back while the old game still owns them
         }
         PushEvent("menu", {{"menu", event->menuName.c_str()}, {"opening", event->opening}});
         return RE::BSEventNotifyControl::kContinue;

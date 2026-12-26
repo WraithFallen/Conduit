@@ -203,7 +203,13 @@ namespace Conduit {
                 SKSE::log::info("Received request ({} B): {}", line.size(), std::string_view(line).substr(0, 160));
                 SKSE::log::debug("Request body: {}", line);
 
-                std::string response = Protocol::HandleRequest(line);
+                std::string response;
+                try {   // nothing may escape a pipe thread: it would terminate the game
+                    response = Protocol::HandleRequest(line);
+                } catch (const std::exception& e) {
+                    SKSE::log::error("Request failed: {}", e.what());
+                    response = "{\"id\":\"\",\"success\":false,\"error\":\"internal error handling the request\"}\n";
+                }
 
                 SKSE::log::info("Sending response ({} B)", response.size());
                 SKSE::log::debug("Response body: {}", response);

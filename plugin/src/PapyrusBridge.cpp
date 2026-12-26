@@ -15,6 +15,8 @@
 #include <memory>
 
 namespace Conduit::PapyrusBridge {
+    static std::atomic<int> g_liveCallbacks{0};
+    int LiveCallbacks() { return g_liveCallbacks.load(); }
 
     using json = nlohmann::json;
 
@@ -509,7 +511,10 @@ namespace Conduit::PapyrusBridge {
         // promise would otherwise throw std::future_error and escape.
         std::atomic<bool> resolved{false};
 
-        PapyrusCallback() = default;
+        // the VM holds this functor (code in the logic DLL) until the call returns, so the DLL may unload
+        // only when none is alive.
+        PapyrusCallback() { g_liveCallbacks.fetch_add(1); }
+        ~PapyrusCallback() override { g_liveCallbacks.fetch_sub(1); }
 
         void operator()(RE::BSScript::Variable a_result) override {
             if (resolved.exchange(true)) return;  // duplicate callback — ignore

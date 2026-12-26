@@ -11,6 +11,13 @@
 #include "PipeServer.h"
 #include "EventSystem.h"
 #include "Recorder.h"
+#include "HostApi.h"
+
+namespace Conduit::HostLogic {   // HostSide.cpp
+    void SetSkse(const SKSE::LoadInterface* a_skse);
+    void LoadAtStartup();
+    void GameEvent(int kind);
+}
 
 namespace {
     std::unique_ptr<Conduit::PipeServer> g_pipeServer;
@@ -25,6 +32,7 @@ namespace {
                 Conduit::EventSystem::GetSingleton().Register();
                 Conduit::Recorder::Get().RegisterInputSink();   // R1 (records only while recording)
                 SKSE::log::info("Event system registered");
+                Conduit::HostLogic::LoadAtStartup();   // the swappable handlers
                 g_pipeServer = std::make_unique<Conduit::PipeServer>();
                 g_pipeServer->Start();
                 SKSE::log::info("Pipe server started on \\\\.\\pipe\\VahlokConduit");
@@ -32,6 +40,11 @@ namespace {
 
             case SKSE::MessagingInterface::kPreLoadGame:
                 SKSE::log::info("Game loading...");
+                Conduit::HostLogic::GameEvent(Conduit::kLogicPreLoad);   // live ref edits go back first
+                break;
+
+            case SKSE::MessagingInterface::kSaveGame:   // sent before the engine writes the save
+                Conduit::HostLogic::GameEvent(Conduit::kLogicSave);
                 break;
 
             case SKSE::MessagingInterface::kPostLoadGame: {
@@ -48,7 +61,7 @@ namespace {
             case SKSE::MessagingInterface::kNewGame: {
                 // a second game in one process gets a broken Papyrus VM (see Helpers::SessionGames).
                 auto& s = Conduit::Helpers::Session();
-                Conduit::WorldManager::ForgetStartMarker();
+                Conduit::HostLogic::GameEvent(Conduit::kLogicNewGame);   // drops the start marker and the last game's ref edits
                 const int before = s.started++;
                 if (before > 0) {
                     s.staleNewGame = true;
@@ -115,6 +128,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse) {
     SKSE::log::info("Vahlok_Conduit v1.0.0 loading...");
 
     SKSE::Init(a_skse);
+    Conduit::HostLogic::SetSkse(a_skse);   // handed to the logic DLL
 
     // Console output capture: opens console menu briefly during command execution
 

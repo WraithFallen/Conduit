@@ -207,7 +207,7 @@ namespace Conduit::QuestManager {
             result["currentStage"] = quest->GetCurrentStageID();
             result["isActive"] = quest->IsActive();
             result["isCompleted"] = quest->IsCompleted();
-            result["isRunning"] = quest->IsRunning();
+            result["isRunning"] = Helpers::QuestRunning(quest);
 
             json objectives = json::array();
             for (auto& obj : quest->objectives) {

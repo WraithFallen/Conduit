@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Server;
@@ -49,10 +50,12 @@ public class UtilityTools : ToolBase
         "Console output may be captured if the command produces text output.")]
     public async Task<object> ExecuteConsoleCommand(string command)
     {
+        // coc / cow answer after their loading screen
+        var moves = Regex.IsMatch(command, @"^\s*(coc|cow|centeroncell|centeronworld)\b", RegexOptions.IgnoreCase);
         var data = await _pipe.SendRequestAsync("execute_command", new JsonObject
         {
             ["command"] = command
-        });
+        }, moves ? 95000 : 10000);
         return DeserializeResponse(data);
     }
 
@@ -359,6 +362,15 @@ public class UtilityTools : ToolBase
     }
 
     [McpServerTool]
+    [Description("Keep MCM settings safe in tests. MCM Helper pages write a change to Data/MCM/Settings at once, saved game or not. Make a " +
+        "backup before a test that changes some. action: status (what changed since), restore (put the files " +
+        "back; what is replaced is kept beside the backup; the running game keeps the changed values until restarted), keep (the " +
+        "changes stay), backup (copy now). older=true: a backup an earlier launch left open. Settings other mods keep in their own " +
+        "files or in the save are not covered.")]
+    public async Task<object> McmSettings(string action = "status", bool older = false)
+        => DeserializeResponse(await _pipe.SendRequestAsync("mcm_settings", new JsonObject { ["action"] = action, ["older"] = older }));
+
+    [McpServerTool]
     [Description("Take a screenshot of the game window. Works WITHOUT Skyrim in the foreground: captures the newest " +
         "SkyrimSE process's window through DWM (PrintWindow, full content) into ConduitShot_<time>.png in the Skyrim root " +
         "and returns its path. Needs bAlwaysActive=1 so the game keeps rendering unfocused, and the window must not be " +
@@ -550,6 +562,24 @@ public class UtilityTools : ToolBase
         return DeserializeResponse(data);
     }
 
+    // the plugin is a permanent host DLL plus a swappable logic DLL (every handler)
+    [McpServerTool]
+    [Description("READ-ONLY. State of Conduit's swappable logic DLL: loaded, generation, the shadow copy in use, whether " +
+        "the deployed Vahlok_ConduitLogic.dll changed since it was loaded (sourceChanged), copies left loaded because they " +
+        "did not drain (leakedCopies), and what still points into it (busy). Answers even when the logic DLL failed to load.")]
+    public async Task<object> LogicStatus()
+        => DeserializeResponse(await _pipe.SendRequestAsync("logic_status"));
+
+    [McpServerTool]
+    [Description("Swap in a rebuilt Conduit logic DLL WITHOUT restarting the game: first overwrite " +
+        "<Conduit mod>\\SKSE\\Plugins\\Vahlok_Conduit\\Vahlok_ConduitLogic.dll (+ .pdb). It loads the new copy, holds new " +
+        "calls, stops the old copy's threads, unloads it once nothing points into it (else leaves it loaded: safe), and " +
+        "starts the new one. Refused during a loading screen. Lifts StopRunaway blocks and ends Conduit walks (the new copy " +
+        "starts clean). Only handler code reloads; the pipe, events, recorder and replayer live in the host DLL and " +
+        "need a game restart to change.")]
+    public async Task<object> ReloadLogic()
+        => DeserializeResponse(await _pipe.SendRequestAsync("reload_logic", null, 30000));   // the drain can wait 10 s
+
     // SkyPatcher: the fields as the game holds them, to compare with houseCARL's post-SkyPatcher state
     [McpServerTool]
     [Description("READ-ONLY. Weapon and armor fields as the running game holds them, after plugins AND SkyPatcher's runtime " +
@@ -579,10 +609,12 @@ public class UtilityTools : ToolBase
 
     // judge a patch in game before writing it to a plugin
     [McpServerTool]
-    [Description("TESTING AID, session only. Sets a weapon's or armor's numeric fields in memory so a balance patch can be " +
+    [Description("TESTING AID, session only. Sets a weapon's, armor's or LIGHT's fields in memory so a patch can be " +
         "judged in game before it is written to a plugin. Never a fix: nothing is saved, and a relaunch restores the " +
         "plugin values. formId: the record. fields: a JSON object; weapons -> damage (whole), weight, speed, reach, " +
-        "critDamage (whole); armor -> armorRating (as the Creation Kit shows it, up to 2 decimals), weight. Gold value " +
+        "critDamage (whole); armor -> armorRating (as the Creation Kit shows it, up to 2 decimals), weight; lights -> red, green, blue (0-255), " +
+        "radius, fade (brightness), flicker / pulse (0 or 1), flickerIntensity, flickerMovement: every loaded light of that " +
+        "base changes at once, and `patchOps` goes straight into housecarl_apply (one placed light: edit_ref). Gold value " +
         "is not offered: the engine can save it. Every field is checked before any is written. Returns before / now / " +
         "original (each field's value before its first preview). Undo with RevertRecordPreview, which restores only " +
         "the previewed fields. Worn or carried gear may need re-equipping to show the change.")]
@@ -611,9 +643,10 @@ public class UtilityTools : ToolBase
     [Description("READ-ONLY. Did these NPCs actually receive this form? value: the distributed form's FormID (a spell, " +
         "levelled spell, shout, perk, keyword, faction, outfit, or an item for inventory). npcs: a JSON array of NPC BASE " +
         "FormIDs, e.g. the set houseCARL predicts for a SPID line (housecarl_records where=[\"spid reaches <line>\"]), or a " +
-        "path '@C:\\...\\file' with one FormID per line. Reads each NPC base record in memory, so the NPCs need not be " +
-        "loaded. Returns has / missing counts and the missing FormIDs: a missing NPC is a prediction the game did not " +
-        "match (or an on-load line whose NPC has not loaded yet). KID: pass a KEYWORD as value and item records " +
+        "path '@C:\\...\\file' with one FormID per line. Reads each NPC base record in memory. SPID 7 distributes when " +
+        "each ACTOR LOADS, so check only " +
+        "NPCs that have loaded this session; for an unloaded NPC 'missing' proves nothing. Returns has / missing counts " +
+        "and the missing FormIDs. KID: pass a KEYWORD as value and item records " +
         "(weapons, armor, potions, books, ...) in npcs, e.g. houseCARL's set for a KID line (where=[\"kid reaches <line>\"]): " +
         "each record is checked for the keyword in memory, after KID ran.")]
     public async Task<object> CheckDistribution(string value, string npcs)

@@ -1,5 +1,6 @@
 // Ported from SkyLink upstream v1.7.0 ScriptStats (MIT, jarvann/SkryimMCM; their FEAT-150 / FEAT-268 / FEAT-280),
 // Renamed to Conduit's namespace and CommonLib layout only.
+#include "TaskQueue.h"
 #include "ScriptStats.h"
 
 #include <RE/Skyrim.h>
@@ -501,8 +502,7 @@ namespace Conduit::ScriptStats {
             std::thread([]() {
                 while (AnyBlocked()) {
                     if (!g_blockTaskQueued.exchange(true)) {
-                        if (auto* tasks = SKSE::GetTaskInterface()) tasks->AddTask([]() { PruneBlockedUpdates(); });
-                        else g_blockTaskQueued = false;
+                        TaskQueue::Post([]() { PruneBlockedUpdates(); });   // counted
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
@@ -540,6 +540,16 @@ namespace Conduit::ScriptStats {
         g_blockedHandles.clear();
         g_blockedGameTime.clear();
         ++g_blockGeneration;
+    }
+
+    // before the logic DLL unloads, its prune thread must be gone. A reload therefore lifts every
+    // StopRunaway block (the new DLL starts with none), the same as a save load does.
+    bool BlockThreadRunning() { return g_blockThreadRunning.load(); }
+    bool StopBlockThread(int timeoutMs) {
+        ClearBlocks();
+        for (int waited = 0; g_blockThreadRunning.load() && waited < timeoutMs; waited += 20)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return !g_blockThreadRunning.load();
     }
 
 }

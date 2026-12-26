@@ -19,6 +19,15 @@ namespace Conduit::Helpers {
 
     using json = nlohmann::json;
 
+    // CommonLib's ControlMap has 17 contexts. The Creations menu added one in 1.6.1130, so everything after the context table
+    // sits 8 bytes later from there on; 1.6.640 and older 1.6 builds still have 17.
+    inline std::uint32_t ControlMapShift() {
+        return offsetof(RE::ControlMap, textEntryCount) == 0x120 && REL::Module::get().version() >= REL::Version(1, 6, 1130, 0) ? 8 : 0;
+    }
+
+    // Commands that call the engine by a 1.6 Address Library number: on 1.5.97 the same number is another function.
+    inline std::string NeedsAE() { return REL::Module::IsAE() ? std::string{} : std::string("This command needs Skyrim 1.6 (its engine addresses are not known for 1.5.97 or VR)"); }
+
     // ==================== Form ID / Actor Value Helpers ====================
 
     // std::stoul alone stops at the first non-hex character, so "0001397Eoops" selected 0x1397E and
@@ -83,9 +92,56 @@ namespace Conduit::Helpers {
             {"illusion", RE::ActorValue::kIllusion}, {"restoration", RE::ActorValue::kRestoration},
             {"enchanting", RE::ActorValue::kEnchanting},
         };
-        auto it = map.find(attribute);
+        std::string low = attribute;
+        for (auto& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto it = map.find(low);
         if (it != map.end()) return it->second;
+        // any other name the game knows (Aggression, Variable07, ...); its lookup ignores case
+        if (auto* list = RE::ActorValueList::GetSingleton(); list && !attribute.empty())
+            if (const auto av = list->LookupActorValueByName(attribute); av != RE::ActorValue::kNone) return av;
         return std::nullopt;
+    }
+
+    // ==================== EditorIDs ====================
+
+    // The game keeps EditorIDs only for some record types (a static or a container answers ""); powerofthree's Tweaks keeps
+    // them all and exports a lookup. Engine first, then that export when the mod is loaded.
+    inline std::string EditorId(const RE::TESForm* form) {
+        if (!form) return {};
+        if (const char* e = form->GetFormEditorID(); e && *e) return Utf8(e);
+        using fn_t = const char* (*)(std::uint32_t);
+        static const auto fn = []() -> fn_t {
+            const auto mod = REX::W32::GetModuleHandleW(L"po3_Tweaks");
+            return mod ? reinterpret_cast<fn_t>(REX::W32::GetProcAddress(mod, "GetFormEditorID")) : nullptr;
+        }();
+        const char* e = fn ? fn(form->GetFormID()) : nullptr;
+        return e ? Utf8(e) : std::string{};
+    }
+
+    // The plugin that DEFINES a form, from its FormID's load-order slot. Not GetFile(0): a placed ref's file list holds only
+    // some of its plugins, so for a vanilla ref a mod overrides it named the mod (seen live, ref 000CA02F).
+    inline const RE::TESFile* DefiningFile(const RE::TESForm* form) {
+        auto* dh = RE::TESDataHandler::GetSingleton();
+        if (!form || !dh) return nullptr;
+        const auto id = form->GetFormID();
+        const auto slot = id >> 24;
+        if (slot == 0xFF) return nullptr;
+        return slot == 0xFE ? dh->LookupLoadedLightModByIndex(static_cast<std::uint16_t>((id >> 12) & 0xFFF))
+                            : dh->LookupLoadedModByIndex(static_cast<std::uint8_t>(slot));
+    }
+
+    // "0CA02F:Skyrim.esm", the spelling houseCARL takes; empty for a form made at runtime
+    inline std::string RecordName(const RE::TESForm* form) {
+        const auto* f = DefiningFile(form);
+        if (!f) return {};
+        const auto id = form->GetFormID();
+        return std::format("{:06X}:{}", (id >> 24) == 0xFE ? id & 0xFFF : id & 0xFFFFFF, f->GetFilename());
+    }
+
+    // The game's own GetQuestRunning: enabled, not waiting on its first stage, no start-up task pending. NOT
+    // CommonLib's TESQuest::IsRunning, which leaves out "enabled" and said true for 1,199 of 1,200 topics' quests.
+    inline bool QuestRunning(const RE::TESQuest* quest) {
+        return quest && quest->data.flags.any(RE::QuestFlag::kEnabled) && quest->data.flags.none(RE::QuestFlag::kStageWait) && !quest->promoteTask;
     }
 
     // ==================== Actor Values ====================
@@ -257,7 +313,14 @@ namespace Conduit::Helpers {
         int started = 0;             // successful loads + new games in this process
         bool staleNewGame = false;   // a new game began after an earlier game in this process
     };
+#ifdef CONDUIT_LOGIC
+    // the host counts game starts; the logic DLL reads the host's numbers (LogicSide.cpp).
+    SessionGames& SessionFromHost();
+    inline SessionGames& Session() { return SessionFromHost(); }
+    inline SessionGames& SessionUnused() {
+#else
     inline SessionGames& Session() {
+#endif
         static SessionGames s;
         return s;
     }

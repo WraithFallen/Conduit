@@ -32,15 +32,33 @@ internal static class Program
             return 0;
         }
 
-        string? server = null;
+        // Exec mode: the same restart-behind-stdio for ANY stdio MCP server, e.g. the Python
+        // `vahlok` server. --exec <program> [--arg <a>]... --watch <file or folder>... [--name <label>]. No shadow copy
+        // (a script is not locked while it runs); a change to any watched file restarts the worker.
+        string? server = null, exec = null, name = null;
+        var execArgs = new List<string>();
+        var watch = new List<string>();
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--server" && i + 1 < args.Length) server = args[++i];
+            else if (args[i] == "--exec" && i + 1 < args.Length) exec = args[++i];
+            else if (args[i] == "--arg" && i + 1 < args.Length) execArgs.Add(args[++i]);
+            else if (args[i] == "--watch" && i + 1 < args.Length) watch.Add(Path.GetFullPath(args[++i]));
+            else if (args[i] == "--name" && i + 1 < args.Length) name = args[++i];
             else
             {
                 Console.Error.WriteLine($"[ConduitLauncher] unknown argument '{args[i]}'");
                 return 2;
             }
+        }
+        if (exec != null)
+        {
+            if (server != null || watch.Count == 0)
+            {
+                Console.Error.WriteLine("[ConduitLauncher] --exec needs at least one --watch and cannot be combined with --server");
+                return 2;
+            }
+            return await new Launcher(exec, execArgs, watch, name ?? Path.GetFileNameWithoutExtension(watch[0])).RunAsync();
         }
         server ??= Path.Combine(AppContext.BaseDirectory, "..", "server", "Conduit.dll");
 
@@ -108,10 +126,25 @@ internal sealed class Launcher
     private readonly SemaphoreSlim _restartLock = new(1, 1);
     private readonly CancellationTokenSource _shutdown = new();
 
-    public Launcher(string serverDll)
+    // Exec mode (null = the Conduit server mode). The label replaces "Conduit" in logs and client-facing errors.
+    private readonly string? _execProgram;
+    private readonly List<string> _execArgs = new();
+    private readonly List<string> _watch = new();
+    private static string _label = "Conduit";
+
+    public Launcher(string program, List<string> args, List<string> watch, string label)
+        : this(watch[0], label)
     {
+        _execProgram = program;
+        _execArgs = args;
+        _watch = watch;
+    }
+
+    public Launcher(string serverDll, string label = "Conduit")
+    {
+        _label = label;
         _serverDll = serverDll;
-        _serverDir = Path.GetDirectoryName(serverDll)!;
+        _serverDir = Directory.Exists(serverDll) ? serverDll : Path.GetDirectoryName(serverDll)!;
 
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var overrideRoot = Environment.GetEnvironmentVariable("CONDUIT_SHADOW_ROOT");
@@ -121,7 +154,7 @@ internal sealed class Launcher
         {
             var logDir = Path.Combine(local, "Vahlok");
             Directory.CreateDirectory(logDir);
-            _logFile = Path.Combine(logDir, "conduit-launcher.log");
+            _logFile = Path.Combine(logDir, _label.ToLowerInvariant() + "-launcher.log");
             var fi = new FileInfo(_logFile);
             if (fi.Exists && fi.Length > MaxLogBytes) File.Move(_logFile, _logFile + ".old", overwrite: true);
         }
@@ -135,15 +168,16 @@ internal sealed class Launcher
 
     public async Task<int> RunAsync()
     {
-        Log($"v{Version} starting (pid {Environment.ProcessId}); server {_serverDll}");
-        if (!File.Exists(_serverDll))
+        Log($"v{Version} starting (pid {Environment.ProcessId}); " +
+            (_execProgram == null ? $"server {_serverDll}" : $"exec {_execProgram} {string.Join(' ', _execArgs)}; watching {string.Join(", ", _watch)}"));
+        if (!File.Exists(_serverDll) && !Directory.Exists(_serverDll))
         {
-            Log($"Server DLL not found: {_serverDll}. Pass --server <path to Conduit.dll>.");
+            Log($"Server not found: {_serverDll}. Pass --server <path to Conduit.dll>, or --watch an existing file.");
             return 2;
         }
 
         AppDomain.CurrentDomain.ProcessExit += (_, _) => KillChildQuietly();
-        CleanOldShadows();
+        if (_execProgram == null) CleanOldShadows();
 
         try
         {
@@ -325,6 +359,7 @@ internal sealed class Launcher
 
     private void StartChildLocked()
     {
+        if (_execProgram != null) { StartExecChildLocked(); return; }
         // Copy only a tree that did not change while it was being copied (a publish can resume after the
         // quiet period, during the drain or the copy itself).
         string stamp;
@@ -368,6 +403,40 @@ internal sealed class Launcher
         _childStdoutTask = Task.Run(() => PumpChildStdoutAsync(child, generation));
         _ = Task.Run(() => PumpChildStderrAsync(child));
         Log($"Server started (pid {child.Id}, generation {generation}, Conduit.dll written {ServerBuildTime()}) from {_shadowDir}");
+    }
+
+    // Exec mode: run the worker in place (no shadow copy). The stamp is taken BEFORE the start, so an edit landing during
+    // startup still differs from it and triggers one more restart rather than being missed.
+    private void StartExecChildLocked()
+    {
+        var stamp = GetFolderStamp();
+        var psi = new ProcessStartInfo(_execProgram!)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = new UTF8Encoding(false),
+            StandardErrorEncoding = new UTF8Encoding(false),
+            StandardInputEncoding = new UTF8Encoding(false),
+            WorkingDirectory = _serverDir,
+        };
+        foreach (var a in _execArgs) psi.ArgumentList.Add(a);
+        psi.Environment["CONDUIT_LAUNCHER_VERSION"] = Version;
+        psi.Environment["PYTHONIOENCODING"] = "utf-8";
+        psi.Environment["PYTHONUNBUFFERED"] = "1";
+
+        var child = Process.Start(psi) ?? throw new InvalidOperationException("Process.Start returned null");
+        int generation = ++_generation;
+        _child = child;
+        _childIn = child.StandardInput;
+        _childIn.NewLine = "\n";
+        _childIn.AutoFlush = false;
+        _loadedStamp = stamp;
+        _childStdoutTask = Task.Run(() => PumpChildStdoutAsync(child, generation));
+        _ = Task.Run(() => PumpChildStderrAsync(child));
+        Log($"Server started (pid {child.Id}, generation {generation}, {Path.GetFileName(_serverDll)} written {ServerBuildTime()})");
     }
 
     private async Task StopChildAsync(int timeoutMs)
@@ -627,7 +696,7 @@ internal sealed class Launcher
             stamp = again;
         }
 
-        Log($"New server build detected (Conduit.dll written {ServerBuildTime()})");
+        Log($"New server build detected ({Path.GetFileName(_serverDll)} written {ServerBuildTime()})");
         lock (_gate)
         {
             // A new build is the fix for a crash loop: start over.
@@ -643,8 +712,13 @@ internal sealed class Launcher
     private string GetFolderStamp()
     {
         var sb = new StringBuilder();
-        foreach (var path in Directory.EnumerateFiles(_serverDir, "*", SearchOption.AllDirectories)
-                     .OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+        var files = _execProgram == null
+            ? Directory.EnumerateFiles(_serverDir, "*", SearchOption.AllDirectories)
+            : _watch.SelectMany(w => Directory.Exists(w)
+                    ? Directory.EnumerateFiles(w, "*", SearchOption.AllDirectories)
+                        .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}__pycache__{Path.DirectorySeparatorChar}"))
+                    : File.Exists(w) ? new[] { w } : Array.Empty<string>());
+        foreach (var path in files.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
             var f = new FileInfo(path);
             sb.Append(Path.GetRelativePath(_serverDir, path)).Append('|').Append(f.Length).Append('|')
@@ -763,12 +837,17 @@ internal sealed class Launcher
     {
         ["jsonrpc"] = "2.0",
         ["id"] = id.DeepClone(),
-        ["error"] = new JsonObject { ["code"] = -32603, ["message"] = message },
+        ["error"] = new JsonObject { ["code"] = -32603, ["message"] = Relabel(message) },
     }.ToJsonString();
+
+    // Exec mode names its own server, and "the game" claims do not apply to a server that does not drive the game.
+    private static string Relabel(string message) => _label == "Conduit" ? message
+        : message.Replace("Conduit's", _label + "'s").Replace("Conduit server", _label + " server")
+                 .Replace("dist/server", "the watched files").Replace(" in the game", "");
 
     private static void Log(string message)
     {
-        var line = $"[ConduitLauncher] {DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}";
+        var line = $"[{_label}Launcher] {DateTime.Now:yyyy-MM-dd HH:mm:ss} {Relabel(message)}";
         lock (LogLock)
         {
             Console.Error.WriteLine(line);

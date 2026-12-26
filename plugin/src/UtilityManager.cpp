@@ -4,6 +4,7 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 
+#include "TextureReload.h"
 #include "WorldManager.h"
 
 #include <algorithm>
@@ -862,6 +863,7 @@ namespace Conduit::UtilityManager {
     json QuitGame() {
         auto* main = RE::Main::GetSingleton();
         if (!main) return {{"error", "Main not available"}};
+        TextureReload::Revert({});   // previews hold a texture each: the engine's own go back before it tears down
         main->quitGame = true;
         return {{"quitting", true}};
     }

@@ -1,4 +1,5 @@
 #include "Integrations.h"
+#include "RefEdit.h"
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
@@ -156,9 +157,9 @@ namespace Conduit::Integrations {
         return {{"value", std::format("{:08X}", value->GetFormID())}, {"valueType", RE::FormTypeToString(value->GetFormType())},
                 {"checked", has.size() + missing.size()}, {"has", has.size()}, {"missingCount", missing.size()},
                 {"missing", missing}, {"skipped", skipped},
-                {"note", "Read from the NPC base records in memory, after every distributor ran at data load. A missing "
-                         "NPC did not receive the form by the time of this call; an NPC whose distribution waits for "
-                         "it to load (SPID on-load lines) shows only once it has loaded."}};
+                {"note", "Read from the base records in memory at this moment. KID applies at data load; SPID 7 applies "
+                         "when each actor LOADS, so for SPID a 'missing' NPC that has not loaded "
+                         "this session proves nothing: check loaded actors only."}};
     }
 
     namespace {
@@ -236,7 +237,18 @@ namespace Conduit::Integrations {
             {"critDamage", 0, 65535, 0}};
         constexpr FieldSpec kArmorFields[] = {{"armorRating", 0, 42949672.95, 2}, {"weight", 0, 100000, -1}};
 
+        // flicker / pulse are 0 or 1; the light's type (spot, shadow) is not offered
+        constexpr FieldSpec kLightFields[] = {
+            {"red", 0, 255, 0}, {"green", 0, 255, 0}, {"blue", 0, 255, 0}, {"radius", 1, 20000, 0}, {"fade", 0, 100, -1},
+            {"flicker", 0, 1, 0}, {"pulse", 0, 1, 0}, {"flickerIntensity", 0, 10, -1}, {"flickerMovement", 0, 1000, -1}};
+
         json SnapshotFields(RE::TESForm* f) {
+            if (auto* l = f->As<RE::TESObjectLIGH>())
+                return {{"red", l->data.color.red}, {"green", l->data.color.green}, {"blue", l->data.color.blue},
+                        {"radius", l->data.radius}, {"fade", l->fade},
+                        {"flicker", l->data.flags.any(RE::TES_LIGHT_FLAGS::kFlicker) ? 1 : 0},
+                        {"pulse", l->data.flags.any(RE::TES_LIGHT_FLAGS::kPulse) ? 1 : 0},
+                        {"flickerIntensity", l->data.flickerIntensityAmplitude}, {"flickerMovement", l->data.flickerMovementAmplitude}};
             if (auto* w = f->As<RE::TESObjectWEAP>())
                 return {{"damage", w->attackDamage}, {"weight", w->weight}, {"speed", w->weaponData.speed},
                         {"reach", w->weaponData.reach}, {"critDamage", w->criticalData.damage}};
@@ -245,7 +257,44 @@ namespace Conduit::Integrations {
             return nullptr;
         }
 
+        // the change as housecarl_apply ops (one Color op for the three channels)
+        json LightOps(RE::TESObjectLIGH* l, const json& original) {
+            json ops = json::array();
+            const std::string id = Helpers::RecordName(l);
+            if (id.empty()) return ops;
+            const json now = SnapshotFields(l);
+            auto set = [&](const char* path, std::string v, const char* op = "Set") {
+                ops.push_back({{"formid", id}, {"field_path", path}, {"op", op}, {"value", std::move(v)}});
+            };
+            bool colour = false;
+            for (const auto& [k, was] : original.items()) {
+                if (now[k] == was) continue;
+                if (k == "red" || k == "green" || k == "blue") colour = true;
+                else if (k == "radius") set("Radius", std::format("{}", l->data.radius));
+                else if (k == "fade") set("FadeValue", std::format("{}", l->fade));
+                else if (k == "flicker") set("Flags", "Flicker", now[k] == 1 ? "Add" : "Remove");
+                else if (k == "pulse") set("Flags", "Pulse", now[k] == 1 ? "Add" : "Remove");
+                else if (k == "flickerIntensity") set("FlickerIntensityAmplitude", std::format("{}", l->data.flickerIntensityAmplitude));
+                else if (k == "flickerMovement") set("FlickerMovementAmplitude", std::format("{}", l->data.flickerMovementAmplitude));
+            }
+            if (colour) set("Color", std::format("{}, {}, {}, 0", l->data.color.red, l->data.color.green, l->data.color.blue));
+            return ops;
+        }
+
         void WriteField(RE::TESForm* f, const std::string& k, double v) {
+            if (auto* l = f->As<RE::TESObjectLIGH>()) {
+                auto flag = [&](RE::TES_LIGHT_FLAGS b) { if (v != 0.0) l->data.flags.set(b); else l->data.flags.reset(b); };
+                if (k == "red") l->data.color.red = static_cast<std::uint8_t>(v);
+                else if (k == "green") l->data.color.green = static_cast<std::uint8_t>(v);
+                else if (k == "blue") l->data.color.blue = static_cast<std::uint8_t>(v);
+                else if (k == "radius") l->data.radius = static_cast<std::uint32_t>(v);
+                else if (k == "fade") l->fade = static_cast<float>(v);
+                else if (k == "flicker") flag(RE::TES_LIGHT_FLAGS::kFlicker);
+                else if (k == "pulse") flag(RE::TES_LIGHT_FLAGS::kPulse);
+                else if (k == "flickerIntensity") l->data.flickerIntensityAmplitude = static_cast<float>(v);
+                else if (k == "flickerMovement") l->data.flickerMovementAmplitude = static_cast<float>(v);
+                return;
+            }
             if (auto* w = f->As<RE::TESObjectWEAP>()) {
                 if (k == "damage") w->attackDamage = static_cast<std::uint16_t>(v);
                 else if (k == "weight") w->weight = static_cast<float>(v);
@@ -264,12 +313,13 @@ namespace Conduit::Integrations {
         try { form = RE::TESForm::LookupByID(Helpers::ParseFormId(idText)); } catch (...) {}
         if (!form) return {{"error", std::format("no form {}", idText)}};
         const bool isWeap = form->As<RE::TESObjectWEAP>() != nullptr;
-        if (!isWeap && !form->As<RE::TESObjectARMO>())
-            return {{"error", std::format("{:08X} is a {}: only weapons and armor can be previewed so far",
+        auto* light = form->As<RE::TESObjectLIGH>();
+        if (!isWeap && !light && !form->As<RE::TESObjectARMO>())
+            return {{"error", std::format("{:08X} is a {}: only weapons, armor and lights can be previewed so far",
                                           form->GetFormID(), RE::FormTypeToString(form->GetFormType()))}};
         if (!fields.is_object() || fields.empty()) return {{"error", "fields must be a non-empty JSON object"}};
-        const auto* specs = isWeap ? kWeaponFields : kArmorFields;
-        const std::size_t nSpecs = isWeap ? std::size(kWeaponFields) : std::size(kArmorFields);
+        const auto* specs = light ? kLightFields : isWeap ? kWeaponFields : kArmorFields;
+        const std::size_t nSpecs = light ? std::size(kLightFields) : isWeap ? std::size(kWeaponFields) : std::size(kArmorFields);
         // Check every field before writing any, so a call is applied whole or not at all.
         std::vector<std::pair<std::string, double>> todo;
         for (const auto& [k, v] : fields.items()) {
@@ -278,7 +328,7 @@ namespace Conduit::Integrations {
             if (!spec) {
                 std::string names;
                 for (std::size_t i = 0; i < nSpecs; ++i) names += (i ? ", " : "") + std::string(specs[i].name);
-                return {{"error", std::format("'{}' is not a previewable {} field. Fields: {}", k, isWeap ? "weapon" : "armor", names)}};
+                return {{"error", std::format("'{}' is not a previewable {} field. Fields: {}", k, light ? "light" : isWeap ? "weapon" : "armor", names)}};
             }
             if (!v.is_number()) return {{"error", std::format("'{}' must be a number", k)}};
             const double d = v.get<double>();
@@ -307,7 +357,14 @@ namespace Conduit::Integrations {
                            "the previewed fields had before their first preview (weights are stored as 32-bit floats, "
                            "so 'now' shows the nearest float). Gear already worn or in an inventory may show the old "
                            "values until it is re-equipped or the menu reopens."}};
-        if (const char* e = form->GetFormEditorID(); e && e[0]) r["editorId"] = Helpers::Utf8(e);
+        if (light) {
+            r["rebuiltLights"] = RefEdit::RebuildRefsOf(fid);
+            r["patchOps"] = LightOps(light, p.fields);
+            r["note"] = "Session only: not saved, gone after a relaunch; revert_record_preview puts the original back. Every "
+                        "loaded light of this base was rebuilt (rebuiltLights); lights carried by actors or built into meshes "
+                        "are not. A placed light may add its own offset: edit_ref lightRadius / lightFade changes just one.";
+        }
+        r["editorId"] = Helpers::EditorId(form);
         return r;
     }
 
@@ -324,6 +381,7 @@ namespace Conduit::Integrations {
                 return false;
             }
             for (const auto& [k, v] : p.fields.items()) WriteField(form, k, v.get<double>());
+            if (form->Is(RE::FormType::Light)) RefEdit::RebuildRefsOf(fid);
             reverted.push_back(id);
             return true;
         };

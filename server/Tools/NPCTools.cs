@@ -75,6 +75,43 @@ public class NPCTools : ToolBase
     }
 
     [McpServerTool]
+    [Description("READ-ONLY. What the camera is looking at, statics included (GetCrosshairRef only sees activatable refs). " +
+        "Casts the camera ray against every loaded reference within range: the 3D's bounding sphere, then the base " +
+        "object's OBND box in the ref's own space. Returns the nearest hits first (refId, baseId, baseType, editorId, " +
+        "model, definedIn, lastChangedBy, distance, pos). Bounds, not triangles: read the list, not only hits[0]; a box " +
+        "the camera is inside (a room) is marked cameraInside and sorted last. playerFacing beside direction is a sanity check.")]
+    public async Task<object> LookAt(int limit = 5, float range = 6000, bool debug = false)
+        => DeserializeResponse(await _pipe.SendRequestAsync("look_at", new JsonObject { ["limit"] = limit, ["range"] = range, ["debug"] = debug }));
+
+    [McpServerTool]
+    [Description("Aim the camera for a screenshot: puts the free camera (tfc) in front of a reference or point, framed to fit, " +
+        "without moving the player. Give refId (or 'player') or point=[x,y,z]. part: whole, head (a portrait at fov 45, from the way " +
+        "the face points) or origin. angle: degrees clockwise from the target's own front (90 = its right side, 180 = behind); " +
+        "height: units above the aim point; distance: 0 fits the target. When something blocks the view it turns, rises or " +
+        "comes closer and says so (movedFor, turnedDeg); exact=true keeps the asked place. view says clear, partly or mostly hidden, with blockedBy. The answer's " +
+        "pos, yaw, pitch and fov repeat the same shot: pass them back for before / after pictures. freeze stops time; the HUD " +
+        "and the player's body are hidden unless told otherwise. action=read tells where the camera is, action=release gives " +
+        "the player's camera back (a load or a save does it too). Refused while riding, in a kill move, or with tfc on already. Aim again after a teleport. Collision decides what blocks: leaves, " +
+        "cloth and effects do not count, so look at the picture.")]
+    public async Task<object> AimCamera(string? refId = null, float[]? point = null, string part = "whole", float angle = 0,
+        float height = 0, float distance = 0, float[]? pos = null, float? yaw = null, float? pitch = null, float? fov = null,
+        bool exact = false, bool freeze = false, bool hideHud = true, bool hidePlayer = true, string action = "aim")
+    {
+        var p = new JsonObject
+        {
+            ["action"] = action, ["part"] = part, ["angle"] = angle, ["height"] = height, ["distance"] = distance,
+            ["exact"] = exact, ["freeze"] = freeze, ["hideHud"] = hideHud, ["hidePlayer"] = hidePlayer
+        };
+        if (!string.IsNullOrEmpty(refId)) p["refId"] = refId;
+        if (point != null) p["point"] = new JsonArray(point.Select(v => (JsonNode)v).ToArray());
+        if (pos != null) p["pos"] = new JsonArray(pos.Select(v => (JsonNode)v).ToArray());
+        if (yaw != null) p["yaw"] = yaw;
+        if (pitch != null) p["pitch"] = pitch;
+        if (fov != null) p["fov"] = fov;
+        return DeserializeResponse(await _pipe.SendRequestAsync("aim_camera", p));
+    }
+
+    [McpServerTool]
     [Description("Kill an actor by reference ID. Removes essential/protected flags first. " +
         "Use GetCrosshairRef or GetNearbyNPCs to get the refId. " +
         "CAUTION: Killing essential NPCs can break quests. Confirm with user first.")]
@@ -145,10 +182,15 @@ public class NPCTools : ToolBase
     [McpServerTool]
     [Description("Place 1-10 copies of a base form (an NPC, a leveled actor list such as a bandit list, an item or object) " +
         "at the player and return each new reference ID (placed[].refId, baseId, name). Unlike the console's placeatme it " +
-        "says exactly what it created, so a test can later kill, move or delete precisely those. baseId: hex FormID.")]
-    public async Task<object> PlaceAtPlayer(string baseId, int count = 1)
+        "says exactly what it created, so a test can later kill, move or delete precisely those. baseId: hex FormID. " +
+        "A leveled NPC or item list (LVLN / LVLI) is rolled first with the engine's own CalculateCurrentFormList, as " +
+        "Papyrus PlaceAtMe does: level (default 0 = the player's level) picks the entries, and each placed[] entry carries " +
+        "rolledBase, rolledFrom and level; rolls lists every rolled entry with its plugin, and emptyRoll:true means the " +
+        "list rolled nothing (chance-none or no entry at that level). A templated NPC still resolves its template on load.")]
+    public async Task<object> PlaceAtPlayer(string baseId, int count = 1, int level = 0)
     {
-        var data = await _pipe.SendRequestAsync("place_at_player", new JsonObject { ["baseId"] = baseId, ["count"] = count });
+        var data = await _pipe.SendRequestAsync("place_at_player",
+            new JsonObject { ["baseId"] = baseId, ["count"] = count, ["level"] = level });
         return DeserializeResponse(data);
     }
 }

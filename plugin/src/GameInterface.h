@@ -168,6 +168,7 @@ namespace Conduit {
         inline json SetRelationshipRank(const std::string& actorFormIdHex, int rank) { return NPCManager::SetRelationshipRank(actorFormIdHex, rank); }
         inline json KillActor(const std::string& refFormIdHex) { return NPCManager::KillActor(refFormIdHex); }
         inline json GetCrosshairRef() { return NPCManager::GetCrosshairRef(); }
+        inline json LookAt(int limit, float range, bool debug = false) { return NPCManager::LookAt(limit, range, debug); }
         inline json SetActorValue(const std::string& attribute, float value, const std::string& refId = "") { return NPCManager::SetActorValue(attribute, value, refId); }
         inline json GetFactions(const std::string& refId = "") { return NPCManager::GetFactions(refId); }
         inline json PlayIdle(const std::string& idleFormIdHex, const std::string& refId = "") { return NPCManager::PlayIdle(idleFormIdHex, refId); }
@@ -177,12 +178,12 @@ namespace Conduit {
         // === World (WorldManager) ===
         inline json Teleport(const std::string& cellId) { return WorldManager::Teleport(cellId); }
         inline json TeleportBack(bool move) { return WorldManager::TeleportBack(move); }
-        inline json PlaceAtPlayer(const std::string& baseId, int count) { return WorldManager::PlaceAtPlayer(baseId, count); }
+        inline json PlaceAtPlayer(const std::string& baseId, int count, int level = 0) { return WorldManager::PlaceAtPlayer(baseId, count, level); }
         inline json GetWeather() { return WorldManager::GetWeather(); }
         inline json SetWeather(const std::string& weatherFormIdOrName) { return WorldManager::SetWeather(weatherFormIdOrName); }
         inline json ListWeathers() { return WorldManager::ListWeathers(); }
         inline json GetCellInfo() { return WorldManager::GetCellInfo(); }
-        inline json GetNearbyObjects(float radius, const std::string& typeFilter) { return WorldManager::GetNearbyObjects(radius, typeFilter); }
+        inline json GetNearbyObjects(const WorldManager::NearbyQuery& q) { return WorldManager::GetNearbyObjects(q); }
         inline json UnlockDoor(const std::string& refFormIdHex) { return WorldManager::UnlockDoor(refFormIdHex); }
         inline json LockDoor(const std::string& refFormIdHex, int lockLevel) { return WorldManager::LockDoor(refFormIdHex, lockLevel); }
         inline json GetContainerInventory(const std::string& refFormIdHex) { return WorldManager::GetContainerInventory(refFormIdHex); }

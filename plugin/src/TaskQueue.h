@@ -25,6 +25,10 @@ namespace Conduit {
 
         // Game-thread jobs stopped by the hardware-fault guard since this DLL loaded (upstream FEAT-220).
         static std::uint32_t FaultCount();
+        // queue a game-thread task that is COUNTED until the game has run and destroyed it, so the logic
+        // DLL can tell when no queued task still points into its code. Use this instead of SKSE AddTask.
+        static void Post(std::function<void()> fn);
+        static int LiveTasks();
     };
 
 }

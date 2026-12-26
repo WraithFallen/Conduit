@@ -89,12 +89,31 @@ namespace Conduit {
         }
     }
 
+    std::uint64_t ProcessStart() {
+        FILETIME a{}, b{}, c{}, d{};
+        GetProcessTimes(GetCurrentProcess(), &a, &b, &c, &d);
+        return (static_cast<std::uint64_t>(a.dwHighDateTime) << 32) | a.dwLowDateTime;
+    }
+
     std::uint32_t TaskQueue::FaultCount() { return g_faults.load(); }
 
     TaskQueue::GameThreadSpan& TaskQueue::LastSpan() {
         thread_local GameThreadSpan span;
         return span;
     }
+
+    namespace {
+        std::atomic<int> g_liveTasks{0};
+        struct LiveToken {
+            LiveToken() { g_liveTasks.fetch_add(1, std::memory_order_acq_rel); }
+            ~LiveToken() { g_liveTasks.fetch_sub(1, std::memory_order_acq_rel); }
+        };
+    }
+    void TaskQueue::Post(std::function<void()> fn) {
+        auto token = std::make_shared<LiveToken>();
+        SKSE::GetTaskInterface()->AddTask([token, fn = std::move(fn)]() { fn(); });
+    }
+    int TaskQueue::LiveTasks() { return g_liveTasks.load(std::memory_order_acquire); }
 
     json TaskQueue::RunOnGameThread(std::function<json()> work, int timeoutMs) {
         auto promise = std::make_shared<std::promise<json>>();
@@ -109,8 +128,8 @@ namespace Conduit {
         // the not-yet-started task skip its work entirely.
         auto cancelled = std::make_shared<std::atomic<bool>>(false);
 
-        // AddTask accepts std::function<void()> directly
-        SKSE::GetTaskInterface()->AddTask([promise, work = std::move(work), cancelled, span]() {
+        // Counted: a cancelled task still sits in the game's queue until it runs and returns.
+        Post([promise, work = std::move(work), cancelled, span]() {
             if (cancelled->load(std::memory_order_acquire)) {
                 // Caller already timed out and abandoned the future — do not run the work.
                 return;

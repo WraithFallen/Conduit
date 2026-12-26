@@ -2,14 +2,15 @@
 
 Conduit lets an AI assistant (anything that speaks the Model Context Protocol: Claude, Codex, ...) read and drive a
 running Skyrim SE/AE game. It is a fork of [jarvann/SkryimMCM](https://github.com/jarvann/SkryimMCM) (SkyLink AI)
-that grew into a testing and debugging tool for large modlists: 140 tools, from inventory and quests to Papyrus
+that grew into a testing and debugging tool for large modlists: about 160 tools, from inventory and quests to Papyrus
 calls, live script diagnostics, an event timeline and record/replay.
 
 ```
 AI host <--stdio/MCP--> launcher --> C# MCP server <--named pipe \\.\pipe\VahlokConduit--> SKSE plugin (in Skyrim)
 ```
 
-- `plugin/`: the SKSE plugin, `Vahlok_Conduit.dll` (C++23, CommonLibSSE-NG). Runs inside the game.
+- `plugin/`: the SKSE plugin (C++23, CommonLibSSE-NG), in two parts: `Vahlok_Conduit.dll` is loaded by SKSE and stays, and
+  `Vahlok_ConduitLogic.dll` holds the commands. `reload_logic` swaps the second one while the game runs.
 - `server/`: the .NET 9 MCP server, `Conduit.dll`. Bridges the AI host and the plugin.
 - `launcher/`: a small stdio front that runs the server from a shadow copy and restarts it when a new build lands,
   so the server can be rebuilt while the host stays open.
@@ -37,17 +38,36 @@ other runtimes may work through the Address Library but are not tested.
 - **World tools**: reference state, enable/disable/delete, placing forms, quest snapshots with alias fills, NPC AI
   state, loaded models and the forms that own them, record previews (try a weapon or armor value in memory before
   writing a patch), and a screenshot that works without the game in the foreground.
+- **Whole test runs in one call**: `run_steps` runs a checked list of commands with expectations and one report;
+  `launch_game` starts the game through Mod Organizer 2; `setup_test` / `set_scene` load a save, travel, set the hour, a quest
+  stage and calm people down, and answer when the place has really loaded.
+- **Seeing**: `aim_camera` puts the free camera in front of a person or object and says what is in the way;
+  `get_nearby_objects`, `look_at` and `inspect_mesh` name what is there, and `check_path` says whether somebody can walk from A
+  to B and where the ground breaks.
+- **Trying changes live**: move, scale and light placed objects, preview a texture or a record's values, change ENB settings,
+  and put everything back. Previews do not reach a save.
+- **`measure_performance`**: frame rate, 1% low, hitches, and whether the graphics card, a processor thread or a frame limiter
+  holds the game back.
+- **`where_is_item` / `where_is_npc`**: every way to get an item in the current load order, with leveled-list odds.
+- **MCM Helper settings** can be backed up before a test and put back after it.
 - **Fixes ported from upstream's later releases** (credited in the code with their upstream BUG/FEAT numbers).
 
 [USAGE.md](USAGE.md) is upstream's tool guide; the tool list itself is in `server/Tools/` (every `[McpServerTool]`
 carries its description). ROADMAP.md is upstream's early roadmap, kept for history.
 
+## Not in this copy
+
+My own build has a few more commands: pressing keys, reading and using menus, holding conversations, explaining a record's
+conditions, listing sounds, and walking an actor somewhere. They call into the game in ways I can't back with a public source, so
+they are left out here. `calm` works, but it can only follow the switches it flipped itself, so do not mix it with `tcai` typed
+in the console.
+
 ## Optional integration with unreleased plugins
 
 `plugin/src/Integrations.cpp` / `Integrations.h` (with the shared-memory layout in
 `plugin/src/common/miin_guard_telemetry.hpp`) and the `get_fix_counters` tool in `server/Tools/UtilityTools.cs` read
-live counters from companion SKSE plugins of mine that are **not released yet**: Miin's exported statistics and the
-crash-guard plugins' shared-memory section, both looked up by name. Without them `get_fix_counters` reports them as
+live counters from companion SKSE plugins: the exported statistics of [Miin](https://github.com/WraithFallen/Miin), and the
+shared-memory section of crash-guard plugins of mine that are **not released**. Both are looked up by name. Without them `get_fix_counters` reports them as
 not loaded; no other tool depends on them.
 
 ## Requirements
@@ -78,8 +98,10 @@ $env:VCPKG_FORCE_SYSTEM_BINARIES = "1"   # vcpkg then uses the pwsh on PATH inst
 ```
 
 This combination (PowerShell 7.4.7, vcpkg 059d760, an empty vcpkg binary cache) was checked with a clean build on
-Windows 10 22H2. Install the plugin (`plugin\build\Release\Vahlok_Conduit.dll`) as a mod
-at `SKSE\Plugins\`. A binary you distribute links CommonLibSSE-NG and must carry its MIT notice (see NOTICE.md).
+Windows 10 22H2.
+
+Install the plugin as a mod: `plugin\build\Release\Vahlok_Conduit.dll` goes to `SKSE\Plugins\`, and
+`Vahlok_ConduitLogic.dll` to the subfolder `SKSE\Plugins\Vahlok_Conduit\` (SKSE must not load it as a plugin of its own). A binary you distribute links CommonLibSSE-NG and must carry its MIT notice (see NOTICE.md).
 
 ## Host configuration
 
@@ -103,6 +125,8 @@ Launch Skyrim through SKSE; the plugin answers from the main menu on.
   VersuchDrei (now GPL-3.0-or-later; earlier releases MIT).
 - The loaded-models tools follow an idea from [Mesh Reload Framework](https://github.com/hakasapl/MeshReloadFramework)
   by hakasapl (GPL-3.0); the code here is an independent implementation.
+- [Where Is It](https://www.nexusmods.com/skyrimspecialedition/mods/202945) by uniwars (GPL-3.0): the item index in
+  `plugin/src/whereisit/`.
 - [CommonLibSSE-NG](https://github.com/CharmedBaryon/CommonLibSSE-NG) by CharmedBaryon.
 - SKSE by Ian Patterson, Stephen Abel, Paul Connelly and Brendan Borthwick.
 
