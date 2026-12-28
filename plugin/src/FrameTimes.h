@@ -8,5 +8,6 @@ namespace Conduit::FrameTimes {
     using json = nlohmann::json;
 
     json Start(const json& args);   // {seconds, noVsync}: room for that long; noVsync shows frames without waiting for the monitor meanwhile
-    json Stop();                    // {frameUs, presentUs, loadingUs, ...}
+    json State();                   // {on, loading, changes}: on is false once the time is up
+    json Stop();                    // {frameUs, presentUs, loadingFrames, ...}
 }

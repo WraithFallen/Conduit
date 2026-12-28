@@ -165,7 +165,9 @@ namespace Conduit::WorldManager {
             if (const char* n = ref->GetName(); n && n[0]) r["name"] = Helpers::Utf8(n);
             refs.push_back(r);
         }
-        return {{"placed", refs}, {"requested", count}, {"base", std::format("{:08X}", id)}};
+        json out = {{"placed", refs}, {"requested", count}, {"base", std::format("{:08X}", id)}};
+        if (refs.size() == 1) out["refId"] = refs[0]["refId"];
+        return out;
     }
 
     json TeleportBack(bool move) {
@@ -1238,6 +1240,9 @@ namespace Conduit::WorldManager {
     static RE::TESObjectREFR* FindMapMarker(const std::string& query, std::string& foundName) {
         const auto terms = Terms(query);
         if (terms.empty()) return nullptr;
+        // "dragonbridge" finds "Dragon Bridge": a name also matches with its spaces out
+        const auto joined = [](std::string s) { std::erase(s, ' '); return Lower(s); };
+        const std::string wanted = joined(query);
         RE::TESObjectREFR* best = nullptr;
         const auto& [map, lock] = RE::TESForm::GetAllForms();
         RE::BSReadLockGuard guard{ lock };
@@ -1249,10 +1254,11 @@ namespace Conduit::WorldManager {
             if (!xm || !xm->mapData) continue;
             const char* n = xm->mapData->locationName.GetFullName();
             const std::string name = n ? n : "";
-            if (name.empty() || !AllTerms(Lower(name), terms)) continue;
-            // prefer an exact (case-insensitive) name over a partial match
-            if (!best || Lower(name) == Lower(query)) { best = ref; foundName = name; }
-            if (Lower(name) == Lower(query)) break;
+            if (name.empty() || (!AllTerms(Lower(name), terms) && joined(name) != wanted)) continue;
+            // prefer an exact name (any case, spaces or not) over a partial match
+            const bool exact = joined(name) == wanted;
+            if (!best || exact) { best = ref; foundName = name; }   // a later exact one may replace it
+            if (Lower(name) == Lower(query)) break;   // the name as typed beats one that only matches without its spaces
         }
         return best;
     }

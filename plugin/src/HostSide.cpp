@@ -169,6 +169,7 @@ namespace {
             else if (n == "replay_stop") r = Conduit::Replayer::Get().Stop(a.value("reason", std::string("stopped")));
             else if (n == "replay_status") r = Conduit::Replayer::Get().Status();
             else if (n == "frames_start") r = Conduit::FrameTimes::Start(a);
+            else if (n == "frames_state") r = Conduit::FrameTimes::State();
             else if (n == "frames_stop") r = Conduit::FrameTimes::Stop();
             else if (n == "enb_get") r = Conduit::EnbBridge::Get(a);
             else if (n == "enb_set") r = Conduit::EnbBridge::Set(a);

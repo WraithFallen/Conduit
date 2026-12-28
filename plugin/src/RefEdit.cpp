@@ -15,7 +15,7 @@
 #include <unordered_set>
 #include <vector>
 
-// TESObjectREFR::MoveTo_Impl moves a ref and rebuilds its 3D and collision; SetScale only rescales the node, so it runs first.
+// The scale is set first and the place after it, so that the collision fits the object that is seen.
 // The change marks this leaves are taken off again (TESForm::RemoveChange).
 
 namespace Conduit { std::uint64_t ProcessStart(); }   // TaskQueue.cpp
@@ -468,8 +468,7 @@ namespace Conduit::RefEdit {
         if (ref->As<RE::Actor>()) return {{"error", "Actors are not placed objects: use move_actor_to"}};
         if (ref->IsDeleted() || ref->IsDisabled()) return {{"error", "The reference is disabled or deleted"}};
         if (!ref->GetParentCell() || !ref->Get3D()) return {{"error", "The reference is not loaded: go near it first"}};
-        // not CanBeMoved (19670): that is Papyrus policy, it refuses statics, trees, flora and furniture by type; the move
-        // itself has no such limit. Projectiles, hazards and the like have their own ref types.
+        // Statics, trees, flora and furniture can be moved here as well, which Papyrus refuses. Projectiles, hazards and the like have their own ref types.
         if (ref->GetFormType() != RE::FormType::Reference) return {{"error", "Not a normal placed reference"}};
 
         const State now = Read(ref);

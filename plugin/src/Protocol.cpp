@@ -5,12 +5,17 @@
 #include "Clock.h"
 #include "Recorder.h"
 #include "CameraAim.h"
+#include "ConditionCheck.h"
+#include "MenuControl.h"
+#include "Watch.h"
 #include "McmBackup.h"
 #include "TestScene.h"
 #include "Performance.h"
 #include "ActorEdit.h"
+#include "StoryEvent.h"
 #include "MeshInspect.h"
 #include "PathCheck.h"
+#include "RecordPreview.h"
 #include "RefEdit.h"
 #include "Replayer.h"
 #include "ScriptStats.h"
@@ -19,6 +24,7 @@
 #include "InventoryManager.h"
 #include "Integrations.h"
 #include "TextureReload.h"
+#include "ScriptReload.h"
 #include "WhereIsIt.h"
 
 #include <SKSE/SKSE.h>
@@ -103,6 +109,9 @@ namespace Conduit::Protocol {
             {"teleport", SafetyTier::SaveLoad},
             {"teleport_back", SafetyTier::SaveLoad},
             {"place_at_player", SafetyTier::SaveLoad},  // no placement in menus or loading
+            {"edit_navmesh_link", SafetyTier::SaveLoad},   // in memory, gone when the area unloads
+            {"probe_script", SafetyTier::Durable},
+            {"reload_script", SafetyTier::Durable},   // links a script class again from its file
             {"reload_texture", SafetyTier::SaveLoad},   // renderer swap, never during a load
             {"set_quest_stage", SafetyTier::SaveLoad},
             {"start_quest", SafetyTier::SaveLoad},
@@ -142,8 +151,13 @@ namespace Conduit::Protocol {
             {"edit_ref", SafetyTier::Durable},              // moves a placed object (kept out of the save)
             {"change_ref_edits", SafetyTier::Durable},      // revert / reapply; the read-only list is ref_edits
             {"set_scene", SafetyTier::SaveLoad},            // moves the player, can set a quest stage
+            {"press_key", SafetyTier::Durable},             // what the player can do, these can do
+            {"select_menu_item", SafetyTier::Durable},
+            {"dialogue", SafetyTier::Durable},
+            {"watch_action", SafetyTier::Arbitrary},   // it can run console commands
             {"change_actor", SafetyTier::Durable},
             {"control_quest", SafetyTier::SaveLoad},
+            {"start_story_quest", SafetyTier::SaveLoad},
             {"answer_message_box", SafetyTier::Durable},   // a button can start quests or spend things
             {"crash_test", SafetyTier::Arbitrary},          // faults on purpose, only from a safe state
             {"quit_game", SafetyTier::Ungated},             // listed on purpose: quitting is allowed from any
@@ -249,7 +263,7 @@ namespace Conduit::Protocol {
         registry["preview_record_fields"] = [](const std::string& id, const json& params) {
             const std::string fid = params.value("formId", std::string());
             const json fields = params.value("fields", json::object());
-            return GameThread(id, [fid, fields]() { return Integrations::PreviewRecordFields(fid, fields); });
+            return GameThread(id, [fid, fields]() { return RecordPreview::Set(fid, fields); });
         };
         // ENB settings; served by the host DLL on this pipe thread (a set waits for ENB's next frame)
         registry["enb"] = [](const std::string& id, const json& params) {
@@ -290,7 +304,7 @@ namespace Conduit::Protocol {
         };
         registry["revert_record_preview"] = [](const std::string& id, const json& params) {
             const std::string fid = params.value("formId", std::string("all"));
-            return GameThread(id, [fid]() { return Integrations::RevertRecordPreview(fid); });
+            return GameThread(id, [fid]() { return RecordPreview::Revert(fid); });
         };
 
         // {"value": "<FormID>", "npcs": ["<NPC base FormID>", ...]}
@@ -746,7 +760,14 @@ namespace Conduit::Protocol {
                 if (r.contains("error")) return MakeResponse(id, false, {}, r["error"].get<std::string>()).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
                 return MakeResponse(id, true, r).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
             }
-            return GameThread(id, [command]() { return GameInterface::ExecuteConsoleCommand(command); });
+            return GameThread(id, [command]() {
+                json r = GameInterface::ExecuteConsoleCommand(command);
+                std::string low = command;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (TestScene::IsCalm() && low.find("startcombat") != std::string::npos)
+                    r["note"] = "Calm is on (setup_test or set_scene switched combat AI and detection off): nobody will fight until set_scene calm=off";
+                return r;
+            });
         };
 
         registry["add_item"] = [](const std::string& id, const json& params) {
@@ -801,6 +822,18 @@ namespace Conduit::Protocol {
             if (auto one = params.value("path", std::string{}); !one.empty()) paths.emplace_back(one, params.value("from", std::string{}));
             if (paths.empty()) return MakeResponse(id, false, {}, "Missing 'path' or 'paths'").dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
             return GameThread(id, [paths]() { return TextureReload::Reload(paths); });
+        };
+
+
+        // {"script": "MyScript", "checkOnly": false}
+        registry["reload_script"] = [](const std::string& id, const json& params) {
+            const auto script = params.value("script", std::string());
+            const bool check = params.value("checkOnly", false);
+            const auto from = params.value("from", std::string());
+            return GameThread(id, [script, from, check]() { return ScriptReload::Reload(script, from, check); });
+        };
+        registry["probe_script"] = [](const std::string& id, const json& params) {
+            return GameThread(id, [params]() { return ScriptReload::Probe(params); });
         };
 
         registry["teleport_back"] = [](const std::string& id, const json& params) {
@@ -878,6 +911,10 @@ namespace Conduit::Protocol {
         registry["get_toggle_state"] = [](const std::string& id, const json&) {
             return GameThread(id, []() { return UtilityManager::GetToggleState(); });
         };
+        registry["set_master_volume"] = [](const std::string& id, const json& params) {
+            const float volume = params.value("volume", -1.0f);
+            return GameThread(id, [volume]() { return UtilityManager::SetMasterVolume(volume); });
+        };
         registry["asset_exists"] = [](const std::string& id, const json& params) {
             json paths = params.value("paths", json::array());
             return GameThread(id, [paths]() { return UtilityManager::AssetExists(paths); });
@@ -915,6 +952,11 @@ namespace Conduit::Protocol {
                 return MakeResponse(id, true, r).dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
             };
         };
+        stepped("press_key", MenuControl::PressKey);
+        stepped("read_menu", MenuControl::ReadMenu);
+        stepped("select_menu_item", MenuControl::SelectItem);
+        stepped("dialogue", MenuControl::Dialogue);
+        stepped("watch_action", Watch::Run);
         stepped("set_scene", TestScene::Set);
         stepped("measure_performance", Performance::Measure);
         stepped("mcm_settings", [](const json& p) { return McmBackup::Run(p.value("action", std::string("status")), p.value("older", false)); });
@@ -924,8 +966,15 @@ namespace Conduit::Protocol {
         };
         onGameThread("inspect_mesh", MeshInspect::Inspect);
         onGameThread("check_path", PathCheck::Check);
+        onGameThread("edit_navmesh_link", PathCheck::EditLink);
         stepped("change_actor", ActorEdit::ChangeAndCheck);
         onGameThread("control_quest", ActorEdit::ControlQuest);
+        stepped("start_story_quest", StoryEvent::Start);
+        // each condition of a record with its live value
+        registry["explain_conditions"] = [](const std::string& id, const json& params) {
+            if (params.value("formId", std::string()).empty()) return MakeResponse(id, false, {}, "Missing 'formId' parameter").dump() + "\n";
+            return GameThread(id, [params]() { return ConditionCheck::Check(params); });
+        };
         // aim the free camera. The report runs a few frames later, so it says where the camera really went.
         registry["aim_camera"] = [](const std::string& id, const json& params) {
             const std::string action = params.value("action", std::string("aim"));

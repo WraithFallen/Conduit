@@ -25,6 +25,15 @@ The MCP server automatically connects when both Skyrim and Claude Desktop are ru
 "What powers do I have?"
 ```
 
+### Testing (one call instead of a script)
+```
+"Watch what drinking this potion changes" (watch_action command=... : only what changed, with times in ms)
+"Block and bash him, what happens?" (watch_action keys="mouse2@0:2000, mouse1@500:900" target=<refId>)
+"Hit a bandit 10 times with this bow" (hit_test with=<weapon> ammo=<arrow> action=shoot hits=10)
+"Does this line notice each of these robes?" (wear_check formId=<line> outfits="id, id id, id")
+"Buy the alchemy lab and the children's room" (dialogue refId=<steward> path="decorate > Alchemy > Children")
+```
+
 ### Inventory
 ```
 "What's in my inventory?" (paged — page 1, 50 items)

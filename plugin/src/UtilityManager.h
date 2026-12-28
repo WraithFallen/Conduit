@@ -12,6 +12,7 @@ namespace Conduit {
         json ReadPluginConfig(const std::string& filename);
         json ListPluginConfigs(const std::string& pattern);
         json GetToggleState();
+        json SetMasterVolume(float volume);
         json AssetExists(const json& paths);
         // loaded model and owning form queries, inspired by Mesh Reload Framework
         json GetLoadedModels(const std::string& filter, int limit);

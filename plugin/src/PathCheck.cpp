@@ -1,11 +1,14 @@
 #include "PathCheck.h"
 #include "Helpers.h"
+#include "TriGap.h"
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <queue>
@@ -54,7 +57,10 @@ namespace Conduit::PathCheck {
             Vec3 Center(std::uint32_t t) const { return (Corner(t, 0) + Corner(t, 1) + Corner(t, 2)) / 3.0f; }
             bool Usable(std::uint32_t t, bool large) const {
                 using F = RE::BSNavmeshTriangle::TriangleFlag;
-                const auto f = Tri(t).triangleFlags;
+                const auto& tri = Tri(t);
+                const auto f = tri.triangleFlags;
+                const auto n = meshes[owner[t]].nav->vertices.size();
+                if (tri.vertices[0] >= n || tri.vertices[1] >= n || tri.vertices[2] >= n) return false;   // names a corner that does not exist
                 return !f.any(F::kDeleted) && !(large && f.any(F::kNoLargeCreatures));
             }
 
@@ -80,25 +86,12 @@ namespace Conduit::PathCheck {
             }
         };
 
+        bool Ledge(RE::EDGE_EXTRA_INFO_TYPE k) { return k == RE::EDGE_EXTRA_INFO_TYPE::kLedgeUp || k == RE::EDGE_EXTRA_INFO_TYPE::kLedgeDown; }
+
         // The nearest point of a triangle to p
         Vec3 Nearest(const Vec3& p, const Vec3& a, const Vec3& b, const Vec3& c) {
-            const Vec3 ab = b - a, ac = c - a, ap = p - a;
-            const float d1 = ab.Dot(ap), d2 = ac.Dot(ap);
-            if (d1 <= 0 && d2 <= 0) return a;
-            const Vec3 bp = p - b;
-            const float d3 = ab.Dot(bp), d4 = ac.Dot(bp);
-            if (d3 >= 0 && d4 <= d3) return b;
-            const float vc = d1 * d4 - d3 * d2;
-            if (vc <= 0 && d1 >= 0 && d3 <= 0) return a + ab * (d1 / (d1 - d3));
-            const Vec3 cp = p - c;
-            const float d5 = ab.Dot(cp), d6 = ac.Dot(cp);
-            if (d6 >= 0 && d5 <= d6) return c;
-            const float vb = d5 * d2 - d1 * d6;
-            if (vb <= 0 && d2 >= 0 && d6 <= 0) return a + ac * (d2 / (d2 - d6));
-            const float va = d3 * d6 - d5 * d4;
-            if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-            const float sum = va + vb + vc;
-            return sum == 0 ? a : a + ab * (vb / sum) + ac * (vc / sum);
+            const auto q = TriGap::OnTriangle({p.x, p.y, p.z}, {{{a.x, a.y, a.z}, {b.x, b.y, b.z}, {c.x, c.y, c.z}}});
+            return {static_cast<float>(q.x), static_cast<float>(q.y), static_cast<float>(q.z)};
         }
 
         struct Spot { std::uint32_t tri = kNowhere; Vec3 at; float off = std::numeric_limits<float>::max(); };
@@ -124,12 +117,23 @@ namespace Conduit::PathCheck {
                 for (int e = 0; e < 3; ++e) {
                     const auto s = g.Across(t, e);
                     if (s.to == kNowhere || in[s.to] || !g.Usable(s.to, large)) continue;
-                    if (!drops && (s.kind == RE::EDGE_EXTRA_INFO_TYPE::kLedgeUp || s.kind == RE::EDGE_EXTRA_INFO_TYPE::kLedgeDown)) continue;
+                    if (!drops && Ledge(s.kind)) continue;
                     in[s.to] = 1;
                     todo.push_back(s.to);
                 }
             }
             return in;
+        }
+
+        std::vector<RE::TESObjectCELL*> LoadedCells() {
+            std::vector<RE::TESObjectCELL*> cells;
+            const auto* tes = RE::TES::GetSingleton();
+            if (tes->interiorCell) cells.push_back(tes->interiorCell);
+            else if (auto* grid = tes->gridCells)
+                for (std::uint32_t x = 0; x < grid->length; ++x)
+                    for (std::uint32_t y = 0; y < grid->length; ++y)
+                        if (auto* c = grid->GetCell(x, y)) cells.push_back(c);
+            return cells;
         }
 
         json MeshName(const Ground& g, std::uint32_t t) {
@@ -140,6 +144,17 @@ namespace Conduit::PathCheck {
             if (file) j["lastEditedBy"] = std::string(file->GetFilename());
             if (from && from != file) j["from"] = std::string(from->GetFilename());
             return j;
+        }
+
+        // Coordinates mean nothing across spaces: a room's 0,0,0 is not the town's.
+        std::string OtherSpace(RE::TESObjectREFR* ref) {
+            const auto* tes = RE::TES::GetSingleton();
+            auto* cell = ref->GetParentCell();
+            if (!cell) cell = ref->GetSaveParentCell();
+            if (!cell || !Helpers::FormReadable(cell)) return "it is in no loaded place";
+            if (tes->interiorCell ? cell == tes->interiorCell : cell->IsExteriorCell() && ref->GetWorldspace() == RE::PlayerCharacter::GetSingleton()->GetWorldspace()) return {};
+            const RE::TESForm* place = cell->IsInteriorCell() ? static_cast<const RE::TESForm*>(cell) : ref->GetWorldspace();
+            return "it is in another place" + (place ? std::format(" ({} {:08X})", Helpers::EditorId(place), place->GetFormID()) : std::string());
         }
 
         bool Point(const json& params, const char* key, Vec3& out, json& said, std::string& error) {
@@ -159,10 +174,185 @@ namespace Conduit::PathCheck {
             RE::TESObjectREFR* ref = nullptr;
             try { if (auto* form = RE::TESForm::LookupByID(Helpers::ParseFormId(v))) ref = form->As<RE::TESObjectREFR>(); } catch (...) {}
             if (!ref) { error = std::format("{}: no placed object with this refId: {}", key, v); return false; }
+            if (const auto why = OtherSpace(ref); !why.empty()) { error = std::format("{}: {:08X}: {}, and only the ground around the player is loaded", key, ref->GetFormID(), why); return false; }
             out = ref->GetPosition();
             said = std::format("{} {:08X}", Helpers::GetRefName(ref), ref->GetFormID());
             return true;
         }
+    }
+
+    // ---- links, live ----
+    // Something else may read the navmesh meanwhile, so every change is made in an order meant to leave a reader the old state
+    // or the new one: an open edge is "no neighbour" whatever its flag says, a grown list is
+    // published as a finished copy, and the old list is left alone (a few hundred bytes, until the game closes).
+    namespace {
+        struct LinkEdit { RE::FormID mesh; const void* data; std::uint16_t tri; int edge; std::uint16_t was, now; bool wasFlag, nowFlag; };
+        std::vector<LinkEdit> g_links;   // newest last
+
+        void SetEdge(RE::BSNavmeshTriangle& t, int edge, std::uint16_t to, bool flag) {
+            std::atomic_ref<std::uint16_t> n(t.triangles[edge]);
+            std::atomic_ref<std::uint16_t> f(reinterpret_cast<std::uint16_t&>(t.triangleFlags));
+            n.store(kNone);
+            if (flag) f.fetch_or(static_cast<std::uint16_t>(1 << edge)); else f.fetch_and(static_cast<std::uint16_t>(~(1 << edge)));
+            n.store(to);
+        }
+
+        // The index of a new link in the mesh's list
+        std::uint16_t AddExtra(RE::NavMesh* nav, const RE::BSNavmeshEdgeExtraInfo& x) {
+            struct Raw { RE::BSNavmeshEdgeExtraInfo* data; std::uint32_t capacity, pad; std::uint32_t size, pad2; };   // BSTArray
+            static_assert(sizeof(Raw) == sizeof(nav->extraEdgeInfo));
+            auto& a = reinterpret_cast<Raw&>(nav->extraEdgeInfo);
+            if (a.size >= 0x7FFF) return kNone;
+            if (a.size == a.capacity) {
+                const auto more = a.capacity + 8;
+                auto* d = static_cast<RE::BSNavmeshEdgeExtraInfo*>(RE::malloc(more * sizeof(RE::BSNavmeshEdgeExtraInfo)));
+                if (!d) return kNone;
+                if (a.size) std::memcpy(d, a.data, a.size * sizeof(*d));
+                std::atomic_ref(a.data).store(d);
+                a.capacity = more;
+            }
+            a.data[a.size] = x;
+            return static_cast<std::uint16_t>(std::atomic_ref(a.size).fetch_add(1));
+        }
+
+        Spot FindOn(const Ground& g, const Vec3& p, RE::FormID only) {
+            if (!only) return Find(g, p, false);
+            Spot best;
+            const auto it = g.byId.find(only);
+            if (it == g.byId.end()) return best;
+            const auto& m = g.meshes[it->second];
+            for (std::uint32_t t = m.first; t < m.first + m.nav->triangles.size(); ++t) {
+                if (!g.Usable(t, false)) continue;
+                const Vec3 q = Nearest(p, g.Corner(t, 0), g.Corner(t, 1), g.Corner(t, 2));
+                if (const float d = q.GetDistance(p); d < best.off) best = {t, q, d};
+            }
+            return best;
+        }
+
+        Vec3 Middle(const Ground& g, std::uint32_t t, int e) { return (g.Corner(t, e) + g.Corner(t, (e + 1) % 3)) / 2.0f; }
+
+        // The edge of t that faces p; open edges only when asked
+        int Edge(const Ground& g, std::uint32_t t, const Vec3& p, bool open) {
+            int best = -1;
+            float d = std::numeric_limits<float>::max();
+            for (int e = 0; e < 3; ++e) {
+                if (open && g.Tri(t).triangles[e] != kNone) continue;
+                const Vec3 a = g.Corner(t, e), b = g.Corner(t, (e + 1) % 3), ab = b - a;
+                const float len = ab.Dot(ab);
+                const Vec3 q = a + ab * (len > 0 ? std::clamp((p - a).Dot(ab) / len, 0.0f, 1.0f) : 0.0f);
+                if (const float x = q.GetDistance(p); x < d) d = x, best = e;
+            }
+            return best;
+        }
+
+        void Set(const Ground& g, std::uint32_t t, int e, std::uint16_t to, bool flag) {
+            const auto& m = g.meshes[g.owner[t]];
+            const auto i = static_cast<std::uint16_t>(t - m.first);
+            auto& tri = m.nav->triangles[i];
+            g_links.push_back({m.nav->GetFormID(), m.nav->triangles.data(), i, e, tri.triangles[e], to, (tri.triangleFlags.underlying() >> e & 1) != 0, flag});
+            SetEdge(tri, e, to, flag);
+        }
+
+        bool Join(const Ground& g, std::uint32_t t, int e, std::uint32_t u, int back) {
+            if (g.owner[t] == g.owner[u]) { Set(g, t, e, static_cast<std::uint16_t>(u - g.meshes[g.owner[u]].first), false); return true; }
+            RE::BSNavmeshEdgeExtraInfo x{};
+            x.type = RE::EDGE_EXTRA_INFO_TYPE::kPortal;
+            x.portal.otherMeshID = g.meshes[g.owner[u]].nav->GetFormID();
+            x.portal.triangle = static_cast<std::uint16_t>(u - g.meshes[g.owner[u]].first);
+            x.portal.edgeIndex = static_cast<std::int8_t>(back);
+            const auto n = AddExtra(g.meshes[g.owner[t]].nav, x);
+            if (n == kNone) return false;
+            Set(g, t, e, n, true);
+            return true;
+        }
+
+        json Side(const Ground& g, std::uint32_t t, int e) {
+            json j = MeshName(g, t);
+            j["edge"] = e;
+            j["pos"] = Pos(e < 0 ? g.Center(t) : Middle(g, t, e));
+            if (e < 0) return j;
+            const auto s = g.Across(t, e);
+            const auto n = g.Tri(t).triangles[e];
+            if (n == kNone) j["leadsTo"] = nullptr;
+            else if (s.to != kNowhere) { j["leadsTo"] = MeshName(g, s.to); if (s.kind != RE::EDGE_EXTRA_INFO_TYPE::kInvalid) j["portalEdge"] = g.meshes[g.owner[t]].nav->extraEdgeInfo[n].portal.edgeIndex; }
+            else j["leadsTo"] = s.unloaded ? "a navmesh that is not loaded" : "a triangle that does not exist";
+            return j;
+        }
+    }
+
+    json EditLink(const json& params) {
+        const std::string op = params.value("op", std::string("look"));
+        if (op == "revert") {
+            int back = 0, gone = 0;
+            for (; !g_links.empty(); g_links.pop_back()) {   // newest first
+                const auto& l = g_links.back();
+                auto* form = RE::TESForm::LookupByID(l.mesh);
+                auto* nav = form ? form->As<RE::NavMesh>() : nullptr;
+                if (!nav || nav->triangles.data() != l.data || l.tri >= nav->triangles.size() || nav->triangles[l.tri].triangles[l.edge] != l.now) { ++gone; continue; }
+                SetEdge(nav->triangles[l.tri], l.edge, l.was, l.wasFlag);
+                ++back;
+            }
+            return {{"edgesPutBack", back}, {"alreadyGone", gone}};
+        }
+        if (op != "look" && op != "join" && op != "cut") return {{"error", "op is look, join, cut or revert"}};
+        if (!RE::TES::GetSingleton() || !RE::PlayerCharacter::GetSingleton()->GetParentCell()) return {{"error", "no place is loaded"}};
+        Vec3 a, b;
+        json saidA, saidB;
+        std::string error;
+        if (!Point(params, "from", a, saidA, error) || !Point(params, "to", b, saidB, error)) return {{"error", error}};
+        RE::FormID onlyA = 0, onlyB = 0;
+        try {
+            if (const auto m = params.value("fromMesh", std::string()); !m.empty()) onlyA = Helpers::ParseFormId(m);
+            if (const auto m = params.value("toMesh", std::string()); !m.empty()) onlyB = Helpers::ParseFormId(m);
+        } catch (...) { return {{"error", "fromMesh / toMesh: a navmesh FormID"}}; }
+        Ground g;
+        for (auto* c : LoadedCells()) g.Add(c);
+        const auto x = FindOn(g, a, onlyA), y = FindOn(g, b, onlyB);
+        if (x.tri == kNowhere || y.tri == kNowhere) return {{"error", "no usable triangle there, or that navmesh is not loaded"}};
+        if (x.tri == y.tri) return {{"error", "both points are on the same triangle"}, {"triangle", MeshName(g, x.tri)}};
+
+        if (op == "cut") {
+            int cut = 0;
+            for (const auto& [t, u] : {std::pair{x.tri, y.tri}, std::pair{y.tri, x.tri}})
+                for (int e = 0; e < 3; ++e) if (g.Across(t, e).to == u) { Set(g, t, e, kNone, false); ++cut; }
+            if (!cut) return {{"error", "these two triangles are not linked"}, {"from", Side(g, x.tri, Edge(g, x.tri, y.at, false))}, {"to", Side(g, y.tri, Edge(g, y.tri, x.at, false))}};
+            return {{"edgesCut", cut}, {"from", MeshName(g, x.tri)}, {"to", MeshName(g, y.tri)}, {"undo", "op=revert"}};
+        }
+
+        // each side's edge that faces the other, open ones first
+        const Vec3 mid = (x.at + y.at) / 2.0f;
+        int e = Edge(g, x.tri, mid, true), f = Edge(g, y.tri, mid, true);
+        json out = {{"from", Side(g, x.tri, e >= 0 ? e : Edge(g, x.tri, mid, false))}, {"to", Side(g, y.tri, f >= 0 ? f : Edge(g, y.tri, mid, false))}};
+        for (int i = 0; i < 3; ++i) {   // a link that is there already is what matters here, either way
+            if (g.Across(x.tri, i).to == y.tri) { out["alreadyLinked"] = true; out["from"] = Side(g, x.tri, i); e = -1; }
+            if (g.Across(y.tri, i).to == x.tri) { out["linkedBack"] = true; out["to"] = Side(g, y.tri, i); }
+        }
+        if (e >= 0) {   // how well the two edges meet
+            const int o = f >= 0 ? f : Edge(g, y.tri, mid, false);
+            const Vec3 p = Middle(g, x.tri, e), q = Nearest(p, g.Corner(y.tri, 0), g.Corner(y.tri, 1), g.Corner(y.tri, 2));
+            out["gap"] = {{"distance", R(p.GetDistance(q))}, {"height", R(q.z - p.z)}, {"edgeMiddlesApart", R(p.GetDistance(Middle(g, y.tri, o)))}};
+            if (op == "join" && p.GetDistance(q) > 64 && !params.value("force", false)) { out["error"] = "the edges are more than 64 units apart: people would walk through the air (force=true does it anyway)"; return out; }
+        }
+        if (op == "look") return out;
+        if (out.contains("alreadyLinked")) { out["error"] = "these two triangles are linked already"; return out; }
+        if (e < 0) { out["error"] = "the first triangle has no open edge: every side already leads somewhere"; return out; }
+        const bool oneWay = params.value("oneWay", false) || f < 0;
+        const bool there = Join(g, x.tri, e, y.tri, f >= 0 ? f : Edge(g, y.tri, mid, false));
+        if (!there || (!oneWay && !Join(g, y.tri, f, x.tri, e))) {
+            if (there) {   // no half links
+                const auto l = g_links.back();
+                SetEdge(g.meshes[g.owner[x.tri]].nav->triangles[l.tri], l.edge, l.was, l.wasFlag);
+                g_links.pop_back();
+            }
+            out["error"] = "the navmesh's link list is full";
+            return out;
+        }
+        out["joined"] = oneWay ? "one way, from the first to the second" : "both ways";
+        if (oneWay && f < 0) out["note"] = "the second triangle has no open edge, so there is no way back over this link";
+        out["from"] = Side(g, x.tri, e);
+        if (!oneWay) out["to"] = Side(g, y.tri, f);
+        out["undo"] = "op=revert";
+        return out;
     }
 
     json Check(const json& params) {
@@ -175,12 +365,7 @@ namespace Conduit::PathCheck {
         const bool large = params.value("large", false), drops = params.value("drops", true);
 
         Ground g;
-        std::vector<RE::TESObjectCELL*> cells;
-        if (tes->interiorCell) cells.push_back(tes->interiorCell);
-        else if (auto* grid = tes->gridCells)
-            for (std::uint32_t x = 0; x < grid->length; ++x)
-                for (std::uint32_t y = 0; y < grid->length; ++y)
-                    if (auto* c = grid->GetCell(x, y)) cells.push_back(c);
+        const auto cells = LoadedCells();
         for (auto* c : cells) g.Add(c);
         if (g.owner.empty()) return {{"error", "no navmesh is loaded here: nobody can walk in this place by themselves"}};
 
@@ -190,7 +375,7 @@ namespace Conduit::PathCheck {
         if (from.tri == kNowhere || to.tri == kNowhere) return {{"error", "no usable triangle here"}};
         out["from"].update(MeshName(g, from.tri));
         out["to"].update(MeshName(g, to.tri));
-        constexpr float kFar = 128;   // a person standing this far from any navmesh is not on it
+        constexpr float kFar = 48;   // farther than this from any navmesh, the point itself is not on it (a neighbouring area may not be loaded)
         json notes = json::array();
         for (const auto& [s, n] : {std::pair{&from, "from"}, std::pair{&to, "to"}})
             if (s->off > kFar) notes.push_back(std::format("{} is {:.0f} units from the nearest navmesh: the answer is about the nearest walkable spot", n, s->off));
@@ -214,7 +399,7 @@ namespace Conduit::PathCheck {
                 const auto s = g.Across(t, e);
                 if (s.unloaded) leaves = true;
                 if (s.to == kNowhere || best[s.to].shut || !g.Usable(s.to, large)) continue;
-                const bool ledge = s.kind == RE::EDGE_EXTRA_INFO_TYPE::kLedgeUp || s.kind == RE::EDGE_EXTRA_INFO_TYPE::kLedgeDown;
+                const bool ledge = Ledge(s.kind);
                 if (ledge && !drops) continue;
                 const Vec3 mid = ledge ? g.Center(s.to) : (g.Corner(t, e) + g.Corner(t, (e + 1) % 3)) / 2.0f;
                 const float cost = best[t].cost + best[t].at.GetDistance(mid);
@@ -273,37 +458,33 @@ namespace Conduit::PathCheck {
                 });
             if (!doors.empty()) out["doorsOnTheWay"] = std::move(doors);
         } else {
-            const auto mine = Reach(g, from.tri, large, drops), theirs = Reach(g, to.tri, large, drops);
+            // what can be reached from here, and from where the goal can be reached: one-way links count the way they lead
+            const auto mine = Reach(g, from.tri, large, drops);
+            const auto theirs = TriGap::CanReach(to.tri, static_cast<std::uint32_t>(g.owner.size()), 3, [&](std::uint32_t t, int e) -> std::int64_t {
+                if (!g.Usable(t, large)) return -1;
+                const auto s = g.Across(t, e);
+                return s.to != kNowhere && g.Usable(s.to, large) && (drops || !Ledge(s.kind)) ? static_cast<std::int64_t>(s.to) : -1;
+            });
             const auto size = [](const std::vector<std::uint8_t>& v) { return std::count(v.begin(), v.end(), std::uint8_t{1}); };
             out["reachableTriangles"] = {{"from", size(mine)}, {"to", size(theirs)}};
-            if (theirs[from.tri]) notes.push_back("the way back works: the only link is one-way (a drop)");
-            // where the two islands come nearest: corners of one against corners of the other, by 256-unit squares
-            std::unordered_map<std::int64_t, std::vector<std::uint32_t>> squares;
-            const auto key = [](int x, int y) { return static_cast<std::int64_t>(x) << 32 | static_cast<std::uint32_t>(y); };
-            const auto sq = [](float v) { return static_cast<int>(std::floor(v / 256)); };
+            if (Reach(g, to.tri, large, drops)[from.tri]) notes.push_back("the way back works: somewhere on it is a one-way link (a drop, or a link that is missing in one direction)");
+            // where the two sides come nearest, over the whole triangles
+            std::vector<std::uint32_t> names[2];
+            std::vector<TriGap::Tri> tris[2];
             for (std::uint32_t t = 0; t < g.owner.size(); ++t)
-                if (theirs[t] && !mine[t]) { const Vec3 c = g.Center(t); squares[key(sq(c.x), sq(c.y))].push_back(t); }
-            struct Gap { float d = std::numeric_limits<float>::max(); Vec3 p, q; std::uint32_t t = 0, u = 0; } gap;
-            for (std::uint32_t t = 0; t < g.owner.size(); ++t) {
-                if (!mine[t]) continue;
-                for (int i = 0; i < 3; ++i) {
-                    if (g.Across(t, i).to != kNowhere) continue;   // only the rim of the island
-                    const Vec3 p = (g.Corner(t, i) + g.Corner(t, (i + 1) % 3)) / 2.0f;
-                    for (int x = sq(p.x) - 2; x <= sq(p.x) + 2; ++x)
-                        for (int y = sq(p.y) - 2; y <= sq(p.y) + 2; ++y) {
-                            const auto it = squares.find(key(x, y));
-                            if (it == squares.end()) continue;
-                            for (const auto u : it->second) {
-                                const Vec3 q = Nearest(p, g.Corner(u, 0), g.Corner(u, 1), g.Corner(u, 2));
-                                if (const float d = q.GetDistance(p); d < gap.d) gap = {d, p, q, t, u};
-                            }
-                        }
-                }
-            }
-            if (gap.d < std::numeric_limits<float>::max())
-                out["nearestGap"] = {{"distance", R(gap.d)}, {"height", R(gap.q.z - gap.p.z)}, {"from", Pos(gap.p)}, {"to", Pos(gap.q)}, {"fromMesh", MeshName(g, gap.t)}, {"toMesh", MeshName(g, gap.u)}};
-            else
-                notes.push_back("the two sides never come within 512 units of each other");
+                for (int side = 0; side < 2; ++side)
+                    if ((side ? theirs : mine)[t]) {
+                        names[side].push_back(t);
+                        TriGap::Tri x;
+                        for (int i = 0; i < 3; ++i) { const Vec3 c = g.Corner(t, i); x.p[i] = {c.x, c.y, c.z}; }
+                        tris[side].push_back(x);
+                    }
+            const auto gap = TriGap::Nearest(tris[0], tris[1]);   // both hold at least their own end
+            const auto t = names[0][gap.a], u = names[1][gap.b];
+            const auto at = [](const TriGap::V& v) { return json{ std::round(v.x), std::round(v.y), std::round(v.z) }; };
+            out["nearestGap"] = {{"distance", std::round(std::sqrt(gap.d2) * 10.0) / 10.0}, {"height", std::round((gap.q.z - gap.p.z) * 10.0) / 10.0}, {"from", at(gap.p)},
+                {"to", at(gap.q)}, {"fromMesh", MeshName(g, t)}, {"toMesh", MeshName(g, u)}};
+            if (gap.d2 < 0.01) notes.push_back("the two sides touch there: a link may be missing, lead one way, or be a jump that drops=false leaves out");
             if (leaves) notes.push_back("the ground goes on into areas that are not loaded: a way round through them is possible");
         }
         if (!notes.empty()) out["notes"] = std::move(notes);

@@ -6,6 +6,7 @@
 #include <SKSE/SKSE.h>
 
 #include <chrono>
+#include <cmath>
 #include <format>
 #include <thread>
 
@@ -27,8 +28,14 @@ namespace Conduit::ActorEdit {
             auto* a = RE::PlayerCharacter::GetSingleton()->GetActorBase();
             auto* b = actor->GetActorBase();
             auto* rel = a && b ? RE::BGSRelationship::GetRelationship(a, b) : nullptr;
-            return rel ? json(4 - static_cast<int>(rel->level.get())) : json(nullptr);   // stored from lover (0) down to archnemesis (8)
+            return rel ? json(4 - static_cast<int>(rel->level.get())) : json(0);   // none kept = neutral; stored from lover (0) down to archnemesis (8)
         }
+    }
+
+    // What was asked and what is there now are two things: before / after always come back, done says whether they agree.
+    static void Done(json& out, bool ok, const std::string& why) {
+        out["done"] = ok;
+        if (!ok) out["why"] = why; else out.erase("why");
     }
 
     json Change(const json& params) {
@@ -40,12 +47,14 @@ namespace Conduit::ActorEdit {
         const std::string what = params.value("what", std::string()), form = params.value("form", std::string());
         const bool remove = params.value("remove", false);
         const auto value = params.contains("value") && params["value"].is_number() ? std::optional(params["value"].get<double>()) : std::nullopt;
+        if (value && !(std::fabs(*value) <= 3.4e38)) return {{"error", "value does not fit"}};
+        const auto whole = [&](int lo, int hi) { return value && *value >= lo && *value <= hi && *value == std::floor(*value); };
         json out = {{"actor", Helpers::GetRefName(actor)}, {"refId", Hex(actor->GetFormID())}, {"what", what}};
         const auto done = [&](const RE::TESForm* f, bool before, bool after) {
             out["form"] = {{"formId", Hex(f->GetFormID())}, {"name", Helpers::GetFormName(f->GetFormID())}};
             out["before"] = before;
             out["after"] = after;
-            if (after == remove) out["error"] = std::format("the game did not {} it", remove ? "remove" : "add");
+            Done(out, after != remove, std::format("the game did not {} it", remove ? "remove" : "add"));
             return out;
         };
 
@@ -57,7 +66,7 @@ namespace Conduit::ActorEdit {
             if (remove) { if (before) actor->RemoveSpell(spell); }
             else if (!before) actor->AddSpell(spell);
             json r = done(spell, before, actor->HasSpell(spell));
-            if (remove && r["after"] == true) r["error"] = "still there: spells of the race or the base record cannot be taken away";
+            if (remove && r["after"] == true) r["why"] = "still there: spells of the race or the base record cannot be taken away";
             return r;
         }
         if (what == "perk") {
@@ -77,24 +86,29 @@ namespace Conduit::ActorEdit {
             auto* f = Find(form);
             auto* faction = f ? f->As<RE::TESFaction>() : nullptr;
             if (!faction) return {{"error", "no faction with this id: " + form}};
+            const auto rankNow = [&] { return actor->IsInFaction(faction) ? json(actor->GetFactionRank(faction, player)) : json(nullptr); };
             const bool before = actor->IsInFaction(faction);
-            const int rank = static_cast<int>(value.value_or(0));
-            if (rank < 0 || rank > 127) return {{"error", "value is the rank, 0 to 127 (remove=true takes the actor out)"}};
+            const json rankBefore = rankNow();
+            if (!remove && value && !whole(0, 127)) return {{"error", "value is the rank, a whole number from 0 to 127 (remove=true takes the actor out)"}};
+            const int rank = static_cast<int>(remove ? 0 : value.value_or(0));
             if (remove) { if (before) actor->RemoveFromFaction(faction); }
             else actor->AddToFaction(faction, static_cast<std::int8_t>(rank));
             json r = done(faction, before, actor->IsInFaction(faction));
-            if (!remove) r["rank"] = rank;
+            r["rankBefore"] = rankBefore;
+            r["rankAfter"] = rankNow();   // read back, not what was asked for
+            if (!remove && r["done"] == true && r["rankAfter"] != rank) Done(r, false, std::format("in the faction, but the rank is not {}", rank));
             return r;
         }
         if (what == "relationship") {
             if (player) return {{"error", "relationship is between the player and somebody else: give a refId"}};
-            if (!value || *value < -4 || *value > 4) return {{"error", "value must be -4 (archnemesis) to 4 (lover)"}};
+            if (!whole(-4, 4)) return {{"error", "value must be a whole number from -4 (archnemesis) to 4 (lover)"}};
             const int rank = static_cast<int>(*value);
             out["before"] = Rank(actor);
             Helpers::ExecuteConsoleCommand(std::format("{:08X}.setrelationshiprank player {}", actor->GetFormID(), rank));   // it creates the relationship when there is none
             out["after"] = Rank(actor);
-            out["means"] = RankName(rank);
-            if (out["after"] != rank) out["error"] = "the game did not take the rank";
+            out["means"] = RankName(out["after"].get<int>());
+            Done(out, out["after"] == rank, "the game did not take the rank");
+            if (const auto* base = actor->GetActorBase()) out["base"] = Hex(base->GetFormID());   // kept there: everybody made from it shares the rank
             return out;
         }
         if (what == "value") {
@@ -126,9 +140,9 @@ namespace Conduit::ActorEdit {
             });
             if (has.contains("error")) return has;
             r["after"] = has["has"];
-            if (r["after"] != remove) return r;
+            if (r["after"] != remove) break;
         }
-        r["error"] = std::format("the game did not {} it", remove ? "remove" : "add");
+        Done(r, r["after"] != remove, std::format("the game did not {} it", remove ? "remove" : "add"));
         return r;
     }
 

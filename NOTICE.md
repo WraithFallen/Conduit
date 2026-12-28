@@ -39,6 +39,11 @@ now GPL-3.0-or-later; its earlier releases were MIT.
 https://github.com/hakasapl/MeshReloadFramework, GPL-3.0. The loaded-models tools follow its idea; the code here is an
 independent implementation.
 
+## Champollion (Orvid, and earlier authors)
+
+https://github.com/Orvid/Champollion, LGPL-3.0. Its published description of the compiled Papyrus format (opcodes and their
+number of arguments) was the reference for `plugin/src/PexProbe.h`; no code of it is included.
+
 ## Where Is It (uniwars)
 
 https://www.nexusmods.com/skyrimspecialedition/mods/202945, GPL-3.0-or-later, Copyright (C) 2026 uniwars. The code in

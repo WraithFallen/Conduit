@@ -20,8 +20,11 @@
 #include "Protocol.h"
 #include "CameraAim.h"
 #include "TestScene.h"
+#include "PathCheck.h"
 #include "Performance.h"
+#include "RecordPreview.h"
 #include "RefEdit.h"
+#include "ScriptReload.h"
 #include "Integrations.h"
 #include "TaskQueue.h"
 #include "WorldManager.h"
@@ -145,7 +148,7 @@ extern "C" __declspec(dllexport) void ConduitLogic_GameEvent(int kind) {
             break;
         case Conduit::kLogicMainMenu: Conduit::TestScene::OnLeaveGame(); Conduit::CameraAim::OnLeaveGame(); Conduit::RefEdit::OnMainMenu(); break;
         case Conduit::kLogicPreLoad: Conduit::TestScene::OnLeaveGame(); Conduit::CameraAim::OnLeaveGame(); Conduit::RefEdit::OnLeaveGame(); break;
-        case Conduit::kLogicSave: Conduit::CameraAim::OnLeaveGame(); Conduit::RefEdit::OnSave(); break;
+        case Conduit::kLogicSave: Conduit::CameraAim::OnLeaveGame(); Conduit::RecordPreview::OnSave(); Conduit::RefEdit::OnSave(); break;
         case Conduit::kLogicLoadGameEvent: Conduit::ScriptStats::ClearBlocks(); break;
         default: break;
     }
@@ -178,7 +181,9 @@ extern "C" __declspec(dllexport) void ConduitLogic_Shutdown() {
         Conduit::TaskQueue::RunOnGameThread([]() {
             Conduit::TestScene::OnLeaveGame();
             Conduit::CameraAim::OnLeaveGame();
-            Conduit::Integrations::RevertRecordPreview("all");
+            Conduit::RecordPreview::Revert("all");
+            Conduit::PathCheck::EditLink({{"op", "revert"}});
+            Conduit::ScriptReload::Probe({{"off", true}});
             return json(TextureReload::ReleaseAll());
         }, 3000);
     } catch (...) {}

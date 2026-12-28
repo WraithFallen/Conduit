@@ -12,6 +12,12 @@ namespace Conduit.Tools;
 [McpServerToolType]
 public class UtilityTools : ToolBase
 {
+    /// <summary>How long a tap lasts. An attack mod drops most 60 ms clicks (3 of 10 landed; 120 and 200 ms: 20 of 20).</summary>
+    internal const int AttackTapMs = 150;
+    internal static int Tap(string key) =>
+        key.Contains("Attack", StringComparison.OrdinalIgnoreCase)
+        || key.Split('+').Any(k => k.Trim().ToLowerInvariant() is "mouse1" or "leftclick") ? AttackTapMs : 60;   // any spelling or order
+
     public UtilityTools(IPipeClient pipe) : base(pipe) { }
 
     [McpServerTool]
@@ -348,18 +354,52 @@ public class UtilityTools : ToolBase
     }
 
     [McpServerTool]
-    [Description("Set the master volume. Value from 0.0 (mute) to 1.0 (full). " +
-        "Affects all game audio including music, effects, and voice.")]
+    [Description("Turn the game's sound down for a test: 0.0 to 1.0, on top of the player's own volume setting (which stays), until the " +
+        "game closes. Not a full mute: a few mods' sounds have their own volume. To undo, call it again with the 'before' it returned.")]
     public async Task<object> SetVolume(float volume)
     {
-        // Use console command to set master volume via game setting
-        var data = await _pipe.SendRequestAsync("execute_command", new JsonObject
-        {
-            ["command"] = $"setgs fAudioMasterVolume {volume:F2}"
-        });
-        await NotifyInGame($"Volume: {volume:P0}");
-        return new { success = true, volume, message = $"Volume set to {volume:P0}" };
+        // Not "setgs fAudioMasterVolume": that is an INI preference, not a game setting, so it changed nothing.
+        var data = await _pipe.SendRequestAsync("set_master_volume", new JsonObject { ["volume"] = volume });
+        if (data is JsonObject o && o["error"] is null) await NotifyInGame($"Volume: {volume:P0}");
+        return DeserializeResponse(data);
     }
+
+    [McpServerTool]
+    [Description("Press a key or mouse button in the game, as the player would (the game itself decides what it means here; the answer's " +
+        "meant says so). Works without the window in front. key: a letter, digit, enter, esc, tab, space, up/down/left/right, f1-f12, " +
+        "shift, ctrl, alt, mouse1, wheeldown ... joined with + for a combination; or control: a control's name, whatever key it is on " +
+        "(Activate, Journal, Tween Menu, Sneak, Ready Weapon, Accept, Cancel); or text: typed into an open text field. holdMs up to " +
+        "10000 (hold Forward to walk). Returns the menus open afterwards. Refused while a message box is open (AnswerMessageBox), " +
+        "for quicksave / quickload, and for text in the console (ExecuteConsoleCommand).")]
+    public async Task<object> PressKey(string key = "", string control = "", string text = "", int times = 1, int holdMs = 0)
+        => DeserializeResponse(await _pipe.SendRequestAsync("press_key", new JsonObject
+        {
+            ["key"] = key, ["control"] = control, ["text"] = text, ["times"] = times, ["holdMs"] = holdMs > 0 ? holdMs : Tap(key.Length > 0 ? key : control)
+        }, 20000 + Math.Clamp(times, 1, 50) * (Math.Clamp(holdMs, 30, 10000) + 400)));
+
+    [McpServerTool]
+    [Description("READ-ONLY. What the open menus show: every visible list (inventory, barter, container, crafting, magic, journal, MCM " +
+        "pages and options, a mod's own Scaleform menu) with its entries (i, text, count, value, disabled) and the selected one. match " +
+        "filters by text; detail gives every field of each entry; texts adds the other visible text (item card, dialogs, buttons). " +
+        "Menus a mod draws itself (ImGui, web UI) cannot be read. For conversations use Dialogue, for message boxes ReadMessageBox.")]
+    public async Task<object> ReadMenu(string menu = "", string match = "", int limit = 60, bool detail = false, bool texts = false)
+        => DeserializeResponse(await _pipe.SendRequestAsync("read_menu", new JsonObject
+        {
+            ["menu"] = menu, ["match"] = match, ["limit"] = limit, ["detail"] = detail, ["texts"] = texts
+        }));
+
+    [McpServerTool]
+    [Description("Choose an entry in an open menu's list and press it, as Enter would: open an MCM page, flip an option, buy, sell, take, " +
+        "craft, equip. text (whole, or a part that fits only one entry; whole in the journal) or index from ReadMenu; list (end of its path) when several " +
+        "lists have it; menu for one below another menu. press=false only selects. It really does what the player's press does: things are spent. The " +
+        "journal's save, load and quit are refused. pressed=true means the menu was told, so read it again for what came of it. A slider that opens next " +
+        "is answered with PressKey (left / right, enter, tab), a message box with AnswerMessageBox. MCM settings files are " +
+        "copied before the first press: McmSettings restores them.")]
+    public async Task<object> SelectMenuItem(string text = "", int index = -1, string list = "", string menu = "", bool press = true)
+        => DeserializeResponse(await _pipe.SendRequestAsync("select_menu_item", new JsonObject
+        {
+            ["text"] = text, ["index"] = index, ["list"] = list, ["menu"] = menu, ["press"] = press
+        }));
 
     [McpServerTool]
     [Description("Keep MCM settings safe in tests. MCM Helper pages write a change to Data/MCM/Settings at once, saved game or not. Make a " +
@@ -369,6 +409,95 @@ public class UtilityTools : ToolBase
         "files or in the save are not covered.")]
     public async Task<object> McmSettings(string action = "status", bool older = false)
         => DeserializeResponse(await _pipe.SendRequestAsync("mcm_settings", new JsonObject { ["action"] = action, ["older"] = older }));
+
+    [McpServerTool]
+    [Description("Talk to people. action=start (refId, within 600 units) opens the conversation; read shows who speaks, the state and the " +
+        "topics (with topicId, infoId and quest, which ExplainConditions takes); say picks a topic by text or index and waits until " +
+        "the next choice or the end, returning every line said; skip cuts the current lines; close ends it. skip=false lets each " +
+        "voice line play out (raise waitSeconds, at most 60). Choices are real: they can start quests, spend gold or start fights. A " +
+        "message box in between is reported, never answered. path: a whole conversation in one call, choices separated by > " +
+        "(\"decorate > Alchemy > Children\"), with refId also opening it (far = the person is brought here first) and closing it at the " +
+        "end; answers with the lines per choice and what changed in the bag meanwhile.")]
+    public async Task<object> Dialogue(string action = "read", string refId = "", string text = "", int index = -1, bool skip = true,
+        double waitSeconds = 15, string path = "")
+        => path.Length > 0 ? await DialoguePath(path, refId, skip, waitSeconds) : DeserializeResponse(await _pipe.SendRequestAsync("dialogue", new JsonObject
+        {
+            ["action"] = action, ["refId"] = refId, ["text"] = text, ["index"] = index, ["skip"] = skip, ["waitSeconds"] = waitSeconds
+        }, 25000 + (int)(Math.Clamp(waitSeconds, 0.5, 60) * 2000)));
+
+    private async Task<Dictionary<string, (string name, int count)>> Bag()
+    {
+        var bag = new Dictionary<string, (string, int)>();
+        var all = await _pipe.SendRequestAsync("get_inventory", new JsonObject());
+        foreach (var i in all?["items"] as JsonArray ?? [])
+            if ((string?)i?["formId"] is string id) bag[id] = ((string?)i["name"] ?? "", (int?)i["count"] ?? 1);
+        return bag;
+    }
+
+    private async Task<object> DialoguePath(string path, string refId, bool skip, double waitSeconds)
+    {
+        var wait = 25000 + (int)(Math.Clamp(waitSeconds, 0.5, 60) * 2000);
+        Task<JsonNode?> Talk(string action, string text = "") => _pipe.SendRequestAsync("dialogue", new JsonObject
+            { ["action"] = action, ["refId"] = refId, ["text"] = text, ["index"] = -1, ["skip"] = skip, ["waitSeconds"] = waitSeconds }, wait);
+        static JsonArray Said(JsonNode? r) => new((r?["said"] as JsonArray ?? []).Select(l => (JsonNode?)((string?)l?["text"] ?? "")).ToArray());
+        static JsonArray Topics(JsonNode? r) => new((r?["topics"] as JsonArray ?? []).Select(t => (JsonNode?)((string?)t?["text"] ?? "")).ToArray());
+        var before = await Bag();
+        var steps = new JsonArray();
+        JsonNode? now = null;
+        string? problem = null;
+        try
+        {
+            if (refId.Length > 0)
+            {
+                try { now = await Talk("start"); }
+                catch (ModelContextProtocol.McpException e) when (e.Message.Contains("Too far") || e.Message.Contains("not loaded here"))
+                {
+                    await _pipe.SendRequestAsync("execute_command", new JsonObject { ["command"] = $"{refId}.moveto player 0 100 0" });
+                    await Task.Delay(1500);
+                    now = await Talk("start");
+                }
+                steps.Add(new JsonObject { ["opened"] = refId, ["said"] = Said(now) });
+                if ((bool?)now?["open"] != true) problem = (string?)now?["note"] ?? "no conversation opened";
+            }
+            foreach (var choice in path.Split('>', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (problem != null) break;
+                now = await Talk("say", choice);
+                steps.Add(new JsonObject { ["chose"] = (string?)now?["chose"]?["text"] ?? choice, ["said"] = Said(now) });
+                if (now?["messageBox"] != null) problem = "a message box opened after: " + choice;
+            }
+        }
+        catch (ModelContextProtocol.McpException e) { problem = e.Message; }
+        var left = Topics(now);
+        // a conversation this call did not open stays as it is
+        string? pending = (string?)now?["state"] is string st && st != "choose" && (bool?)now["open"] == true ? "they were still talking at the end" : now?["otherMenu"] is JsonNode m ? "another menu is open: " + m : null;
+        if (refId.Length > 0 && problem is null)
+            try
+            {
+                var shut = await Talk("close");
+                if ((bool?)shut?["closed"] == false) problem = "the conversation did not close";
+            } catch (ModelContextProtocol.McpException e) { problem = "it could not be closed: " + e.Message; }
+        JsonArray? bag = [];
+        var more = 0;
+        string? bagNote = null;
+        try
+        {
+            var after = await Bag();
+            foreach (var id in before.Keys.Union(after.Keys))
+            {
+                var d = (after.TryGetValue(id, out var a) ? a.count : 0) - (before.TryGetValue(id, out var b) ? b.count : 0);
+                if (d != 0 && bag.Count >= 40) more++;
+                else if (d != 0) bag.Add(new JsonObject { ["item"] = after.TryGetValue(id, out a) ? a.name : before[id].name, ["id"] = id, ["count"] = d });
+            }
+        }
+        catch (ModelContextProtocol.McpException e) { bag = null; bagNote = "the bag could not be read again, so nothing is known about it: " + e.Message; }
+        if (more > 0) bagNote = $"{more} more changes are not listed";
+        return DeserializeResponse(new JsonObject
+        {
+            ["ok"] = problem is null && pending is null, ["problem"] = problem, ["pending"] = pending, ["steps"] = steps, ["topicsAtEnd"] = left,
+            ["bagChange"] = bag, ["bagNote"] = bagNote
+        });
+    }
 
     [McpServerTool]
     [Description("Take a screenshot of the game window. Works WITHOUT Skyrim in the foreground: captures the newest " +
@@ -585,7 +714,7 @@ public class UtilityTools : ToolBase
     [Description("READ-ONLY. Weapon and armor fields as the running game holds them, after plugins AND SkyPatcher's runtime " +
         "edits: weapons -> damage, value, weight, speed, reach, critDamage, attack / attackFail / equip / unequip sounds, " +
         "impactDataSet, model, keywords; armor -> armorRating, value, weight, keywords. formIds: a JSON array of FormIDs, " +
-        "or '@C:\\...\\file' with one FormID per line (at most 2000). Compare with housecarl_records source={\"overlay\": " +
+        "or '@C:\\...\\file' with one FormID per line (at most 2000). Compare with houseCARL (a separate tool), housecarl_records source={\"overlay\": " +
         "\"skypatcher\", \"state\": \"post\"} to see whether SkyPatcher applied what its INIs say.")]
     public async Task<object> ReadRecordFields(string formIds)
     {
@@ -609,15 +738,17 @@ public class UtilityTools : ToolBase
 
     // judge a patch in game before writing it to a plugin
     [McpServerTool]
-    [Description("TESTING AID, session only. Sets a weapon's, armor's or LIGHT's fields in memory so a patch can be " +
-        "judged in game before it is written to a plugin. Never a fix: nothing is saved, and a relaunch restores the " +
-        "plugin values. formId: the record. fields: a JSON object; weapons -> damage (whole), weight, speed, reach, " +
-        "critDamage (whole); armor -> armorRating (as the Creation Kit shows it, up to 2 decimals), weight; lights -> red, green, blue (0-255), " +
-        "radius, fade (brightness), flicker / pulse (0 or 1), flickerIntensity, flickerMovement: every loaded light of that " +
-        "base changes at once, and `patchOps` goes straight into housecarl_apply (one placed light: edit_ref). Gold value " +
-        "is not offered: the engine can save it. Every field is checked before any is written. Returns before / now / " +
-        "original (each field's value before its first preview). Undo with RevertRecordPreview, which restores only " +
-        "the previewed fields. Worn or carried gear may need re-equipping to show the change.")]
+    [Description("TESTING AID, session only. Changes a record's numbers in memory, so a patch can be judged in game before it is " +
+        "written. Never a fix: nothing is saved, a relaunch restores the plugin values. formId: the record, or the name of a game " +
+        "setting (fJumpHeightMin). fields: a JSON object; {} changes nothing and lists the fields with their values now. weapons: " +
+        "damage, weight, speed, reach, critDamage. armor: armorRating, weight. lights: red, green, blue, radius, fade, flicker, " +
+        "pulse, flickerIntensity, flickerMovement (every loaded light of that base; one placed light: edit_ref). weathers: " +
+        "FogDistanceDayFar ..., WindSpeed, SunGlare, SkyUpperColor.Day = [red, green, blue] ... spells, enchantments, potions, " +
+        "scrolls: Effects[0].Data.Magnitude / Area / Duration, spells also BaseCost, ChargeTime. magic effects: BaseCost, " +
+        "TaperWeight ... people (the base record): Configuration.HealthOffset, Configuration.SpeedMultiplier, " +
+        "PlayerSkills.SkillValues[OneHanded] ... game settings: value. Gold value is not offered: the engine can save it. Every field " +
+        "is checked before any is written. Returns before / now / original and patchOps for housecarl_apply (a game setting's name " +
+        "its EditorID only). Undo with RevertRecordPreview. The note says what has to be redone to see the change.")]
     public async Task<object> PreviewRecordFields(string formId, string fields)
     {
         JsonNode? parsed;

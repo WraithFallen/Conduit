@@ -477,4 +477,24 @@ namespace Conduit::Helpers {
         return result;
     }
 
+    // Every readable reference of the loaded cells: the interior, else the attached grid cells. Never use CommonLib's
+    // TES::ForEachReferenceInRange for this: it follows a worldspace pointer that can be stale (TESWorldSpace::GetSkyCell) and
+    // crashed three times. build.ps1 refuses it.
+    template <class F>
+    void EachLoadedRef(F&& visit) {
+        auto* tes = RE::TES::GetSingleton();
+        if (!tes) return;
+        auto walk = [&](RE::TESObjectCELL* cell) {
+            if (!cell || !FormReadable(cell) || !cell->IsAttached()) return;
+            cell->ForEachReference([&](RE::TESObjectREFR* ref) {
+                if (ref && FormReadable(ref)) visit(ref);
+                return RE::BSContainer::ForEachResult::kContinue;
+            });
+        };
+        if (tes->interiorCell) walk(tes->interiorCell);
+        else if (auto* grid = tes->gridCells)
+            for (std::uint32_t x = 0; x < grid->length; ++x)
+                for (std::uint32_t y = 0; y < grid->length; ++y) walk(grid->GetCell(x, y));
+    }
+
 }

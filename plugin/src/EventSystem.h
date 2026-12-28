@@ -53,6 +53,7 @@ namespace Conduit {
         // menu sink and read from the pipe thread, so get_game_safety can answer during a load instead of timing out
         // on a game thread that is busy loading.
         static bool LoadingScreenActive();
+        static bool LoadingScreenShown();              // host only: until the screen is really gone; the gate above opens a moment earlier
         static std::uint32_t LoadingScreenChanges();   // openings and closings so far: one frame can hold a whole load
 
         // finished game loads since the DLL loaded (ping reports it; StackReport resets its history on change).

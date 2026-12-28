@@ -6,4 +6,5 @@
 namespace Conduit::PathCheck {
     using json = nlohmann::json;
     json Check(const json& params);
+    json EditLink(const json& params);   // join or cut two triangles in memory; game thread
 }

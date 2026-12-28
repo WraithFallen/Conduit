@@ -11,6 +11,7 @@
 #include <format>
 #include <map>
 #include <set>
+#include <string_view>
 #include <vector>
 
 // Read-only, game thread. Everything comes from the scene graph as it stands, after texture sets, swaps and scripts, which the
@@ -55,7 +56,7 @@ namespace Conduit::MeshInspect {
             std::size_t limit = 40;
             std::map<const RE::NiAVObject*, const RE::TESForm*> parts;   // worn part -> its item
             json shapes = json::array(), collision = json::array(), problems = json::array();
-            std::size_t total = 0, hidden = 0, matched = 0, triangles = 0, bodies = 0;
+            std::size_t total = 0, hidden = 0, matched = 0, triangles = 0, bodies = 0, old = 0;
             std::set<const RE::NiAVObject*> seen;
 
             void Texture(json& list, json& shape, const char* slot, const char* wanted, RE::NiSourceTexture* shown, bool loadsHere) {
@@ -80,10 +81,15 @@ namespace Conduit::MeshInspect {
                 if (isHidden) ++hidden;
                 json s = {{"name", g->name.empty() ? "(no name)" : Helpers::Utf8(g->name.c_str())}};
                 auto& rt = g->GetGeometryRuntimeData();
+                // Worn and skinned shapes count nothing themselves: their triangles are in the skin's parts
+                const auto* cut = rt.skinInstance ? rt.skinInstance->skinPartition.get() : nullptr;
+                const std::uint32_t cuts = cut && cut->partitions.data() && cut->numPartitions <= 64 ? cut->numPartitions : 0;
                 if (auto* tri = g->AsTriShape()) {
-                    s["triangles"] = tri->GetTrishapeRuntimeData().triangleCount;
-                    s["vertices"] = tri->GetTrishapeRuntimeData().vertexCount;
-                    if (!isHidden) triangles += tri->GetTrishapeRuntimeData().triangleCount;
+                    std::size_t faces = tri->GetTrishapeRuntimeData().triangleCount, corners = tri->GetTrishapeRuntimeData().vertexCount;
+                    if (!faces) for (std::uint32_t i = 0; i < cuts; ++i) faces += cut->partitions[i].triangles;
+                    if (!corners && cuts) corners = cut->vertexCount;
+                    s["triangles"] = faces;
+                    s["vertices"] = corners;
                 } else {
                     s["kind"] = g->GetRTTI() ? g->GetRTTI()->name : "?";   // particles, lines
                 }
@@ -139,22 +145,63 @@ namespace Conduit::MeshInspect {
                         const auto& data = d->GetRuntimeData();
                         json parts = json::array();
                         int off = 0;
+                        std::size_t offTriangles = 0;
                         const int n = std::clamp(data.numPartitions, 0, 64);
                         for (int i = 0; data.partitions && i < n; ++i) {
                             const auto& p = data.partitions[i];
-                            if (!p.editorVisible) ++off;
+                            if (!p.editorVisible) {
+                                ++off;
+                                if (cuts == static_cast<std::uint32_t>(data.numPartitions)) offTriangles   // the two lists go side by side
+                                    += cut->partitions[i].triangles;
+                            }
                             parts.push_back(p.editorVisible ? json(p.slot) : json(std::format("{} off", p.slot)));
                         }
                         s["bodySlots"] = std::move(parts);
+                        if (off && s.contains("triangles")) {
+                            const auto all = s["triangles"].get<std::size_t>();
+                            s["trianglesOff"] = off == n ? all : std::min(all, offTriangles);
+                            if (off < n && !offTriangles) s["trianglesOff"] = "unknown";
+                        }
                         if (n > 0 && off == n) s["allPartsOff"] = true;   // covered by other gear: normal under armour
                     } else {
                         s["skinned"] = true;
                     }
                 }
+                if (!isHidden && s.contains("triangles"))
+                    triangles += s["triangles"].get<std::size_t>() - (s.contains("trianglesOff") && s["trianglesOff"].is_number() ? s["trianglesOff"].get<std::size_t>() : 0);
                 if (!find.empty() && Lower(s.dump(-1, ' ', false, json::error_handler_t::replace)).find(find) == std::string::npos) return;
                 ++matched;
                 if (shapes.size() < limit) shapes.push_back(std::move(s));
             }
+
+            // A shape of the older kind (NiTriShape and its family): the usual cast does not know it, and it has its own layout.
+            static bool OldShape(const RE::NiAVObject* o) {
+                for (const auto* r = o->GetRTTI(); r; r = r->GetBaseRTTI())
+                    if (r->GetName() && std::string_view(r->GetName()) == "NiGeometry") return true;
+                return false;
+            }
+            void Old(RE::NiAVObject* o, bool isHidden, const RE::TESForm* item) {
+                ++total;
+                ++old;
+                if (isHidden) ++hidden;
+                json s = {{"name", o->name.empty() ? "(no name)" : Helpers::Utf8(o->name.c_str())}, {"kind", o->GetRTTI()->GetName()},
+                          {"note", "older kind of shape: only its place and corners are read, and trianglesShown leaves it out"}};
+                // its data and its skin lie side by side, and headers disagree on which comes first: the object says itself what it is
+                const auto& two = static_cast<const RE::NiGeometry*>(o)->GetRuntimeData();
+                for (const auto* p : { reinterpret_cast<const RE::NiObject*>(two.m_spSkinInstance.get()), reinterpret_cast<const RE::NiObject*>(two.m_spModelData.get()) })
+                    for (const auto* r = p ? p->GetRTTI() : nullptr; r; r = r->GetBaseRTTI())
+                        if (r->GetName() && std::string_view(r->GetName()) == "NiGeometryData") { s["vertices"] = reinterpret_cast<const RE::NiGeometryData*>(p)->vertices; break; }
+                if (item) s["item"] = std::format("{} {:08X}", Helpers::GetFormName(item->GetFormID()), item->GetFormID());
+                if (isHidden) s["hidden"] = true;
+                s["center"] = Pos(o->worldBound.center);
+                s["radius"] = R(o->worldBound.radius);
+                if (!find.empty() && Lower(s.dump(-1, ' ', false, json::error_handler_t::replace)).find(find) == std::string::npos) return;
+                ++matched;
+                if (shapes.size() < limit) shapes.push_back(std::move(s));
+            }
+
+            // Which child a switch shows (NiSwitchNode's index, as newer CommonLibSSE-NG headers have it); -1 = none
+            static std::int32_t Shown(const RE::NiAVObject* sw) { return *reinterpret_cast<const std::int32_t*>(reinterpret_cast<const std::uint8_t*>(sw) + 0x12C); }
 
             void Body(RE::NiAVObject* o) {
                 auto* c = o->collisionObject.get();
@@ -183,8 +230,13 @@ namespace Conduit::MeshInspect {
                 if (const auto it = parts.find(o); it != parts.end()) item = it->second;
                 Body(o);
                 if (auto* g = o->AsGeometry()) { Shape(g, isHidden, item); return; }
-                if (auto* n = o->AsNode())
-                    for (auto& child : n->GetChildren()) Node(child.get(), isHidden, item, depth + 1);
+                if (auto* n = o->AsNode()) {
+                    const bool sw = o->AsSwitchNode() != nullptr;
+                    std::int32_t at = 0;
+                    for (auto& child : n->GetChildren()) Node(child.get(), isHidden || (sw && at++ != Shown(o)), item, depth + 1);
+                    return;
+                }
+                if (OldShape(o)) Old(o, isHidden, item);
             }
         };
     }
@@ -209,6 +261,7 @@ namespace Conduit::MeshInspect {
         json out = {{"ref", std::format("{:08X}", ref->GetFormID())}, {"name", Helpers::GetRefName(ref)}, {"root", Helpers::Utf8(root->name.c_str())},
                     {"base", base ? json{{"formId", std::format("{:08X}", base->GetFormID())}, {"editorId", Helpers::EditorId(base)}} : json(nullptr)},
                     {"shapeCount", w.total}, {"hiddenShapes", w.hidden}, {"trianglesShown", w.triangles}};
+        if (w.old) out["olderShapes"] = w.old;
         if (base)
             if (auto* m = base->As<RE::TESModel>(); m && m->GetModel()) out["model"] = Helpers::Utf8(m->GetModel());
         if (!w.find.empty()) out["matched"] = w.matched;

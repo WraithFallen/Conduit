@@ -137,7 +137,9 @@ namespace Conduit {
                 if (shout) {
                     player->AddShout(shout);
                     for (int i = 0; i < 3; i++) {
+                        // UnlockWord does nothing for a word the player has not learned: teach it first.
                         if (shout->variations[i].word) {
+                            shout->variations[i].word->SetPlayerKnows(true);
                             player->UnlockWord(shout->variations[i].word);
                         }
                     }
@@ -146,6 +148,7 @@ namespace Conduit {
 
                 auto* word = form->As<RE::TESWordOfPower>();
                 if (word) {
+                    word->SetPlayerKnows(true);
                     player->UnlockWord(word);
                     return {{"unlocked", true}, {"formId", formIdHex}, {"name", word->GetName()}, {"type", "word"}};
                 }

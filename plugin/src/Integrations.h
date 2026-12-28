@@ -22,8 +22,6 @@ namespace Conduit {
         // SkyPatcher readback: weapon / armor fields as held in memory (compare with houseCARL's post-SkyPatcher state).
         json ReadRecordFields(const json& ids);
         // session-only, in-memory preview of weapon / armor numeric fields, and its revert ("all" or one).
-        json PreviewRecordFields(const std::string& id, const json& fields);
-        json RevertRecordPreview(const std::string& id);
     }
 
 }

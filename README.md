@@ -2,7 +2,7 @@
 
 Conduit lets an AI assistant (anything that speaks the Model Context Protocol: Claude, Codex, ...) read and drive a
 running Skyrim SE/AE game. It is a fork of [jarvann/SkryimMCM](https://github.com/jarvann/SkryimMCM) (SkyLink AI)
-that grew into a testing and debugging tool for large modlists: about 160 tools, from inventory and quests to Papyrus
+that grew into a testing and debugging tool for large modlists: about 175 tools, from inventory and quests to Papyrus
 calls, live script diagnostics, an event timeline and record/replay.
 
 ```
@@ -25,8 +25,9 @@ other runtimes may work through the Address Library but are not tested.
   of crashing.
 - **Safety**: save/load, teleport, quest-flow, console and Papyrus-call actions are refused while `get_game_safety`
   reports an unsafe state (a loading screen, saving, a kill move). Durable changes (inventory, stats, perks) are gated
-  only after `set_safety_policy` turns that on (off by default), and a caller can force any gated action with
-  `"override_safety": true`. A fault inside a game-thread task is caught and reported instead of taking the game down.
+  only after the pipe command `set_safety_policy` turns that on (off by default), and a pipe client can force any gated action with
+  `"override_safety": true`; neither is an MCP tool. Most faults inside a game-thread task are caught and reported instead of
+  taking the game down.
 - **Waiting instead of polling**: `wait_for` blocks until an event (menu, cell, load, combat) or a safe state.
 - **Event timeline and record/replay**: every response and event carries one clock, and input plus events can be
   recorded and replayed. The source names the recorder's stages: R1 records, R2 replays the recorded pose and R3
@@ -44,8 +45,19 @@ other runtimes may work through the Address Library but are not tested.
 - **Seeing**: `aim_camera` puts the free camera in front of a person or object and says what is in the way;
   `get_nearby_objects`, `look_at` and `inspect_mesh` name what is there, and `check_path` says whether somebody can walk from A
   to B and where the ground breaks.
-- **Trying changes live**: move, scale and light placed objects, preview a texture or a record's values, change ENB settings,
-  and put everything back. Previews do not reach a save.
+- **Playing the player's part**: `press_key` presses keys and controls, `read_menu` and `select_menu_item` use inventory, shop,
+  crafting, journal and MCM lists, and `dialogue` holds a whole conversation and says what changed in the bag.
+- **Answering "why?"**: `explain_conditions` lists the conditions on a spell, dialogue line, package, perk, quest or recipe with
+  their live values and pass or fail, for the actor and target you name. Random conditions and those that need a story event are
+  marked as unknown, and only the first 500 lines of a list are read. `probe_script` adds log lines to a loaded Papyrus script while
+  the game runs, without its source (not to native functions).
+- **Tests in one call**: `watch_action` samples values, effects and states every frame while something happens, `hit_test`
+  measures hits against a target, `wear_check` tries outfits against a line or spell, and `start_story_quest` starts a quest the
+  story manager owns, such as a wilderness encounter.
+- **Trying changes live**: move, scale and light placed objects, preview a texture or a record's values (items, weathers, spells,
+  people, game settings), join or cut a navmesh seam, swap in a recompiled script with `reload_script`, change ENB settings, and
+  put everything back. Previews are taken out before a save is written, with one exception: an effect that is active on somebody
+  while its record is previewed keeps the previewed strength and time in the save. Use a test save.
 - **`measure_performance`**: frame rate, 1% low, hitches, and whether the graphics card, a processor thread or a frame limiter
   holds the game back.
 - **`where_is_item` / `where_is_npc`**: every way to get an item in the current load order, with leveled-list odds.
@@ -57,10 +69,17 @@ carries its description). ROADMAP.md is upstream's early roadmap, kept for histo
 
 ## Not in this copy
 
-My own build has a few more commands: pressing keys, reading and using menus, holding conversations, explaining a record's
-conditions, listing sounds, and walking an actor somewhere. They call into the game in ways I can't back with a public source, so
-they are left out here. `calm` works, but it can only follow the switches it flipped itself, so do not mix it with `tcai` typed
-in the console.
+My own build has three more commands: listing the sounds that play, walking an actor somewhere, and reloading Open Animation
+Replacer's configs. The first two call into the game in ways I can't back with a public source, and the third waits for that mod's
+author to agree.
+
+Three others differ a little from mine:
+
+- `calm` can only follow the switches it flipped itself, so do not mix it with `tcai` typed in the console.
+- `explain_conditions` asks about the actor and target you give. For packages, scenes, perks and vendors the game may ask about
+  somebody else, and the tool does not guess whom.
+- `read_menu` finds lists by the part names SkyUI's and the game's own menus use. A mod's menu that uses other names may show no
+  list; `press_key` still works there.
 
 ## Optional integration with unreleased plugins
 
@@ -101,7 +120,9 @@ This combination (PowerShell 7.4.7, vcpkg 059d760, an empty vcpkg binary cache) 
 Windows 10 22H2.
 
 Install the plugin as a mod: `plugin\build\Release\Vahlok_Conduit.dll` goes to `SKSE\Plugins\`, and
-`Vahlok_ConduitLogic.dll` to the subfolder `SKSE\Plugins\Vahlok_Conduit\` (SKSE must not load it as a plugin of its own). A binary you distribute links CommonLibSSE-NG and must carry its MIT notice (see NOTICE.md).
+`Vahlok_ConduitLogic.dll` to the subfolder `SKSE\Plugins\Vahlok_Conduit\` (SKSE must not load it as a plugin of its own).
+`plugin\scripts\VahlokProbe.pex` goes to `Scripts\`: `reload_script` and `probe_script` pass the changed script through it, and it must
+be there when the game starts. A binary you distribute links CommonLibSSE-NG and must carry its MIT notice (see NOTICE.md).
 
 ## Host configuration
 

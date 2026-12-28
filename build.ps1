@@ -9,6 +9,9 @@ $cmakeBin = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Comm
 if (Test-Path $cmakeBin) { $env:PATH = "$cmakeBin;$env:PATH" }
 Set-Location (Join-Path $PSScriptRoot "plugin")
 if (-not (Test-Path "extern\CommonLibSSE-NG\CMakeLists.txt")) { throw "plugin\extern\CommonLibSSE-NG missing: clone CommonLibSSE-NG there (see README: Building)" }
+# TES::ForEachReferenceInRange crashed three times (stale worldspace pointer): Helpers::EachLoadedRef instead
+$bad = Select-String -Path src\*.cpp, src\*.h -Pattern '(tes|TES::GetSingleton\(\))\s*->\s*ForEachReferenceInRange'
+if ($bad) { throw "TES::ForEachReferenceInRange crashes, use Helpers::EachLoadedRef: $($bad -join '; ')" }
 cmake --preset default "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Zi" "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO"
 if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
 # two DLLs. Vahlok_Conduit.dll (host) -> <mod>\SKSE\Plugins\; Vahlok_ConduitLogic.dll + .pdb ->

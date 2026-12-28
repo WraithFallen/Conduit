@@ -42,10 +42,14 @@ set(HOST_SOURCES
 )
 set(LOGIC_SOURCES
     src/CameraAim.cpp
+    src/ConditionCheck.cpp
+    src/MenuControl.cpp
+    src/Watch.cpp
     src/McmBackup.cpp
     src/TestScene.cpp
     src/Performance.cpp
     src/ActorEdit.cpp
+    src/StoryEvent.cpp
     src/MeshInspect.cpp
     src/PathCheck.cpp
     src/Clock.cpp
@@ -58,9 +62,11 @@ set(LOGIC_SOURCES
     src/ScriptStats.cpp
     src/Protocol.cpp
     src/QuestManager.cpp
+    src/RecordPreview.cpp
     src/RefEdit.cpp
     src/TaskQueue.cpp
     src/TextureReload.cpp
+    src/ScriptReload.cpp
     src/UIManager.cpp
     src/UtilityManager.cpp
     src/WorldManager.cpp

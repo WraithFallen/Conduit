@@ -91,8 +91,8 @@ public class WorldTools : ToolBase
         => DeserializeResponse(await _pipe.SendRequestAsync("move_to_npc", new JsonObject { ["query"] = query }));
 
     [McpServerTool]
-    [Description("READ-ONLY. Current god mode, the collision state Conduit has set per ref, and the fAudioMasterVolume " +
-        "setting, so a change made by a toggle or set_volume can be restored exactly. Immortal mode has no getter " +
+    [Description("READ-ONLY. Current god mode, the collision state Conduit has set per ref, and two volumes: " +
+        "masterVolume (what set_volume changes; pass it back to restore) and fAudioMasterVolume (the player's own setting, on top; never pass that one). Immortal mode has no getter " +
         "(toggle_immortal_mode reports what console tim printed).")]
     public async Task<object> GetToggleState()
         => DeserializeResponse(await _pipe.SendRequestAsync("get_toggle_state"));
@@ -231,7 +231,7 @@ public class WorldTools : ToolBase
         if (angle != null) p["angle"] = angle;
         if (hour != null) p["hour"] = hour;
         if (stage != null) p["stage"] = stage;
-        return DeserializeResponse(await _pipe.SendRequestAsync("set_scene", p, 30000 + (int)(Math.Clamp(waitSeconds, 1, 60) * 2000)));
+        return DeserializeResponse(await _pipe.SendRequestAsync("set_scene", p, 45000 + (int)(Math.Clamp(waitSeconds, 1, 60) * 3300)));
     }
 
     [McpServerTool]

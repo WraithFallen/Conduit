@@ -205,7 +205,8 @@ namespace Conduit::InventoryManager {
                 equipManager->EquipShout(actor, shout);
                 r["type"] = "shout";
                 r["ok"] = true;
-                r["verified"] = false;   // no read-back for shouts yet
+                // The voice slot is set at once when the actor can use it.
+                r["verified"] = actor->GetActorRuntimeData().selectedPower == shout;
                 return r;
             }
 

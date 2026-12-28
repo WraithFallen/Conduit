@@ -84,6 +84,22 @@ public class NPCTools : ToolBase
         => DeserializeResponse(await _pipe.SendRequestAsync("look_at", new JsonObject { ["limit"] = limit, ["range"] = range, ["debug"] = debug }));
 
     [McpServerTool]
+    [Description("READ-ONLY. Why does (or doesn't) this apply? Lists every condition on a record with its live value and pass / fail for an " +
+        "actor, asked of the game's own evaluator. formId: FormID or EditorID of a spell, enchantment, potion, magic effect, dialogue " +
+        "line (INFO) or topic (DIAL: all its lines, and which can be said), package, perk (requirements and entries), quest (dialogue, " +
+        "story manager and alias conditions), scene, recipe, idle, message, loading screen or vendor faction. actor: refId or player: " +
+        "who the effect lands on, the speaker, the package's or perk's owner. target: the other party (default: the caster is the " +
+        "actor; the player is spoken to). failing says in one line what blocks it; a line marked orNext is joined by OR with the next. " +
+        "value null = the function gave no answer. random and unknown lines are named, not guessed. failedOnly: only what blocks. " +
+        "Use it before calling a spell, line or perk broken. Conditions only: a quest that is not running, a schedule or a script can " +
+        "still stop it.")]
+    public async Task<object> ExplainConditions(string formId, string actor = "player", string target = "", bool failedOnly = false, int limit = 40)
+        => DeserializeResponse(await _pipe.SendRequestAsync("explain_conditions", new JsonObject
+        {
+            ["formId"] = formId, ["actor"] = actor, ["target"] = target, ["failedOnly"] = failedOnly, ["limit"] = limit
+        }));
+
+    [McpServerTool]
     [Description("Aim the camera for a screenshot: puts the free camera (tfc) in front of a reference or point, framed to fit, " +
         "without moving the player. Give refId (or 'player') or point=[x,y,z]. part: whole, head (a portrait at fov 45, from the way " +
         "the face points) or origin. angle: degrees clockwise from the target's own front (90 = its right side, 180 = behind); " +

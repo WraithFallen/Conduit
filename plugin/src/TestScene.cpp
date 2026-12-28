@@ -97,7 +97,7 @@ namespace Conduit::TestScene {
         json WaitReady(double seconds) {
             const auto start = Clock::now();
             const auto end = start + std::chrono::duration<double>(seconds);
-            int last = -2, still = 0, coming = 0;
+            int last = -2, still = 0, coming = -1;
             while (Clock::now() < end) {
                 std::this_thread::sleep_for(200ms);
                 if (EventSystem::LoadingScreenActive()) { still = 0; last = -2; continue; }
@@ -105,13 +105,17 @@ namespace Conduit::TestScene {
                 try {
                     const json r = OnGame([]() -> json { const auto a = Look(); return {{"n", a.drawn}, {"c", a.coming}}; });
                     now = r["n"].get<int>();
-                    coming = r["c"].get<int>();
+                    if (const int c = r["c"].get<int>(); c != coming) { coming = c; still = 0; last = -2; }   // a cell just came: its objects are still to come
                 } catch (...) { still = 0; last = -2; continue; }
                 // counted from where the quiet began, so a slow trickle is not quiet; a bird more or less is
                 if (now > 0 && std::abs(now - last) <= 2) ++still; else { still = 0; last = now; }
                 // a cell can stay unattached for good at the edge of a world: then a longer quiet has to do
                 if (still >= (coming ? 20 : 5) && !EventSystem::LoadingScreenActive())
-                    return {{"ready", true}, {"objects", now}, {"waited", std::round(std::chrono::duration<double>(Clock::now() - start).count() * 10.0) / 10.0}};
+                {
+                    json r = {{"ready", true}, {"objects", now}, {"waited", std::round(std::chrono::duration<double>(Clock::now() - start).count() * 10.0) / 10.0}};
+                    if (coming) r["note"] = std::format("{} cells around never came in; nothing else changed for {} s", coming, still / 5);
+                    return r;
+                }
             }
             return {{"ready", false}, {"objects", last}};
         }
@@ -137,6 +141,12 @@ namespace Conduit::TestScene {
 
         json QuestNow(const RE::TESQuest* q) { return {{"stage", q->currentStage}, {"running", Helpers::QuestRunning(q)}, {"completed", q->IsCompleted()}}; }
     }
+
+    bool IsCalm() {   // what the game does, not what was asked: tdetect in the console may have changed it since
+        auto* lists = RE::ProcessLists::GetSingleton();
+        return g_calm && lists && !lists->runDetection;
+    }
+    json SetCalm(bool on) { return Calm(on); }
 
     void OnLeaveGame() {
         if (!g_calm) return;

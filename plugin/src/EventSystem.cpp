@@ -530,10 +530,15 @@ namespace Conduit {
         }
         std::atomic<bool> g_loadingScreen{ false };
         std::atomic<std::uint32_t> g_loadingChanges{ 0 };
+        std::atomic<bool> g_loadingMenu{ false };     // the menu itself, by its own events only
         std::atomic<int> g_gameLoads{ 0 };
         std::atomic<std::uint64_t> g_loadDone{ 0 };   // NowMs() of the last finished save load
     }
     bool EventSystem::LoadingScreenActive() { return g_loadingScreen.load(std::memory_order_acquire); }
+    bool EventSystem::LoadingScreenShown() {
+        // 15 s after a finished load an open menu means its close was missed
+        return g_loadingMenu.load(std::memory_order_acquire) && (LoadingScreenActive() || NowMs() - g_loadDone.load(std::memory_order_acquire) < 15000);
+    }
     std::uint32_t EventSystem::LoadingScreenChanges() { return g_loadingChanges.load(std::memory_order_acquire); }
     int EventSystem::GameLoads() { return g_gameLoads.load(std::memory_order_acquire); }
 
@@ -597,9 +602,11 @@ namespace Conduit {
         if (!event) return RE::BSEventNotifyControl::kContinue;
         if (event->menuName == RE::LoadingMenu::MENU_NAME) {
             g_loadingScreen.store(event->opening, std::memory_order_release);
+            g_loadingMenu.store(event->opening, std::memory_order_release);
             g_loadingChanges.fetch_add(1, std::memory_order_acq_rel);
             NoteLoadingScreen(event->opening);
         } else if (event->menuName == RE::MainMenu::MENU_NAME && event->opening) {
+            g_loadingMenu.store(false, std::memory_order_release);
             g_loadingScreen.store(false, std::memory_order_release);   // back at the main menu = not loading
             HostLogic::GameEvent(kLogicMainMenu);   // live ref edits go back while the old game still owns them
         }

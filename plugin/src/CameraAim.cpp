@@ -187,7 +187,7 @@ namespace Conduit::CameraAim {
                 if (on >= length) return {};
                 a = a + (b - a) * (on / length);
               }
-              return {};
+              return { false, 0, true };   // too much of the target in the way to say
             };
             if (auto b = cast(eye, aim, true); b.hit) return b;
             return cast(aim, eye, false);
@@ -221,10 +221,21 @@ namespace Conduit::CameraAim {
         }
 
         // A menu's own camera (the Tween menu) lies over the free one: closing it would bring back a free camera nobody owns.
+        // CommonLib calls the list plain pointers, but each entry holds a reference, and stepping back gives it up: an entry
+        // changed without that count let the game delete a camera state still in use. Entries are changed in place, never fewer.
         void DropCovered(RE::PlayerCamera* cam) {
             auto* free = cam->cameraStates[RE::CameraState::kFree].get();
-            for (auto it = cam->tempReturnStates.begin(); it != cam->tempReturnStates.end();)
-                it = *it == free ? cam->tempReturnStates.erase(it) : it + 1;
+            auto* third = cam->cameraStates[RE::CameraState::kThirdPerson].get();
+            auto* first = cam->cameraStates[RE::CameraState::kFirstPerson].get();
+            auto& back = cam->tempReturnStates;
+            for (auto& s : back)
+                if (s && (s == free || (g.wasFirst && s == third))) {
+                    auto* now = g.wasFirst ? first : third;
+                    if (!now) continue;
+                    now->IncRef();
+                    s->DecRef();   // the camera's own table still holds it, so this is never the last one
+                    s = now;
+                }
         }
         bool Covered(RE::PlayerCamera* cam) {
             auto* free = cam->cameraStates[RE::CameraState::kFree].get();

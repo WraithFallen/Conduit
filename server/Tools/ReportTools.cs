@@ -8,7 +8,7 @@ using ModelContextProtocol.Server;
 namespace Conduit.Tools;
 
 /// <summary>
-/// Workshop ("what just happened"): one call that reads the logs of the current or last launch and names what
+/// "What just happened": one call that reads the logs of the current or last launch and names what
 /// earlier launches did not have. Reads files only: works while the game loads, hangs or is closed.
 /// </summary>
 [McpServerToolType]

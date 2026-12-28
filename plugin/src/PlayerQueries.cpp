@@ -307,6 +307,14 @@ namespace Conduit::PlayerQueries {
         };
         addHand("rightHand", player->GetEquippedObject(false));
         addHand("leftHand", player->GetEquippedObject(true));
+        if (auto* ammo = player->GetCurrentAmmo())
+            equipped.push_back({{"slot", "ammo"}, {"formId", std::format("{:08X}", ammo->GetFormID())}, {"name", Helpers::Utf8(ammo->GetName())}, {"type", "ammo"}});
+        if (auto* power = player->GetActorRuntimeData().selectedPower) {
+            equipped.push_back({{"slot", "voice"},
+                                {"formId", std::format("{:08X}", power->GetFormID())},
+                                {"name", power->GetName()},
+                                {"type", power->Is(RE::FormType::Shout) ? "shout" : "power"}});
+        }
 
         return {{"equipped", equipped}};
     }
@@ -583,6 +591,18 @@ namespace Conduit::PlayerQueries {
                 spells.push_back(f);
             } catch (...) {
                 continue;
+            }
+        }
+
+        // Items are not in MagicFavorites: a favorited item carries an ExtraHotkey in its inventory entry.
+        if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+            for (auto& [form, data] : player->GetInventory()) {
+                if (!form || data.first <= 0 || !data.second || !data.second->IsFavorited()) continue;
+                const char* shown = data.second->GetDisplayName();
+                spells.push_back({{"formId", std::format("{:08X}", form->GetFormID())},
+                                  {"name", shown && shown[0] ? shown : form->GetName()},
+                                  {"type", "item"},
+                                  {"count", data.first}});
             }
         }
 

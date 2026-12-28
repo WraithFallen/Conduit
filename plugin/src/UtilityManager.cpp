@@ -835,6 +835,8 @@ namespace Conduit::UtilityManager {
                 {"covers", kModelCoverage}};
     }
 
+    static constexpr RE::FormID kMasterCategory = 0x000EB803;   // Skyrim.esm AudioCategoryMaster
+
     // Getters for what the toggles / set_volume change, so a probe can restore exactly.
     json GetToggleState() {
         json r;
@@ -843,10 +845,24 @@ namespace Conduit::UtilityManager {
         r["immortalMode"] = nullptr;
         r["immortalNote"] = "console tim state has no known getter; toggle_immortal_mode reports what tim printed";
         r["collisionTracked"] = WorldManager::GetTrackedCollision();
-        auto* gs = RE::GameSettingCollection::GetSingleton();
-        auto* vol = gs ? gs->GetSetting("fAudioMasterVolume") : nullptr;
+        // An INI preference (what the options menu saves), not a game setting; the live value is the master category's.
+        auto* prefs = RE::INIPrefSettingCollection::GetSingleton();
+        auto* vol = prefs ? prefs->GetSetting("fAudioMasterVolume:AudioMenu") : nullptr;
         r["fAudioMasterVolume"] = vol ? json(vol->GetFloat()) : json(nullptr);
+        auto* master = RE::TESForm::LookupByID<RE::BGSSoundCategory>(kMasterCategory);
+        r["masterVolume"] = master ? json(master->GetCategoryVolume()) : json(nullptr);
         return r;
+    }
+
+    // The master category itself, until the options menu or a restart sets it again; the player's saved preference stays.
+    json SetMasterVolume(float volume) {
+        if (!(volume >= 0.0f && volume <= 1.0f)) return {{"error", "volume is 0.0 to 1.0"}};
+        auto* master = RE::TESForm::LookupByID<RE::BGSSoundCategory>(kMasterCategory);
+        if (!master) return {{"error", "No master sound category (AudioCategoryMaster)"}};
+        const float before = master->GetCategoryVolume();
+        master->SetCategoryVolume(volume);
+        return {{"before", before}, {"masterVolume", master->GetCategoryVolume()},
+                {"note", "for this launch; the saved preference is unchanged"}};
     }
 
     // from SkyLink upstream v1.7.0 UtilityManager (MIT, jarvann/SkryimMCM; their FEAT-278).
